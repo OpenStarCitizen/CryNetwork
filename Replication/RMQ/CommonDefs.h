@@ -4,8 +4,8 @@
 #include <EASTL/vector.h>
 
 #include "Gateway/ConnectionIdManager.h"
-#include "Gateway/DisconnectionInfo.h"
-#include "Gateway/SequenceNumber.h"
+#include <Network/DisconnectResult.h>
+#include <Network/SequenceNumber.h>
 #include "Serialized/BitStream.h"
 #include "Serialized/SerializedStream.h"
 #include "CigFixedSizeFunction.h"

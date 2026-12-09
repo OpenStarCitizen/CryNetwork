@@ -49,6 +49,7 @@ public:
 	virtual void ScheduleWriteMessages() override;
 	virtual bool Bind(const std::vector<eastl::span<CigPODWeakPtr<const CReplicatedEntity>>, TempAllocator<eastl::span<CigPODWeakPtr<const CReplicatedEntity>>>>& batches) override;
 	virtual bool BindBatchAsyncSpawnsCompleted(unsigned int batchId) override;
+	virtual bool Unbind(const eastl::span<CigPODWeakPtr<const CReplicatedEntity>>& replicatedEntities) override;
 	virtual bool Unbind(const std::vector<eastl::span<CigPODWeakPtr<const CReplicatedEntity>>, TempAllocator<eastl::span<CigPODWeakPtr<const CReplicatedEntity>>>>& batches) override;
 	virtual void Stow(CigPODWeakPtr<const CReplicatedEntity> pRootRepEnt, const eastl::span<CigPODWeakPtr<const CReplicatedEntity>>& destroyEntities, const SStowRequest& stowRequest) override;
 	virtual void Bury(CigPODWeakPtr<const CReplicatedEntity> pRootRepEnt, const eastl::span<CigPODWeakPtr<const CReplicatedEntity>>& destroyEntities) override;
@@ -58,7 +59,7 @@ public:
 	virtual void RequestViewSyncForEntity(CigPODWeakPtr<const CReplicatedEntity> pRepEnt, uint16_t flags) override;
 
 	void Stow(EntityId rootEntityId, const eastl::span<CigPODWeakPtr<const CReplicatedEntity>>& destroyEntities, const SStowRequest& stowRequest);
-	void StowFailed(EntityId entityId);
+	void StowFailed(EntityId rootEntity, const SStowRequest& request, const char* reason);
 	void ProcessEntityGraphResponse();
 	void PullRootUnstreamables(CigResult<IContextEstablishTask::EResult, SDisconnectionInfo>& taskResult);
 	void PullZoneHosts(const std::vector<EntityId>& zoneHosts, CigResult<IContextEstablishTask::EResult, SDisconnectionInfo>& taskResult);

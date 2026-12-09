@@ -7,8 +7,8 @@
 
 SRMQDeliveryNotifierConfig::SRMQDeliveryNotifierConfig(StartupConfig::IConfigManager* pManager)
 	: StartupConfig::IConfig(pManager, "net_rmq", "delivery", "RMQ Delivery Notifier Configuration")
-	, initial_reserve(this, "initial_reserve", "Initial notification reserve count", 100)
-	, max_callbacks_to_process(this, "max_callbacks_to_process", "Maximum callbacks to invoke per update", 0x7FFFFFFF)
+	, initial_reserve(this, "initial_reserve", "", 100)
+	, max_callbacks_to_process(this, "max_callbacks_to_process", "", 0x7FFFFFFF)
 {
 }
 

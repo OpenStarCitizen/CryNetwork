@@ -447,7 +447,7 @@ namespace cig
 
 			CIG_LOG_WARNING(
 				"RMQ Failed To Write Msg",
-				"Failed to write msg {}( {}) with estimated payload {} bytes, header bytes {}",
+				"Failed to write msg $$($$) with estimated payload $$ bytes, header bytes $$",
 				msg.m_msgDescription,
 				msg.m_msgTypeId,
 				estimatedMsgBytes,

@@ -431,76 +431,50 @@ namespace cig
 			uint32_t numAcksSentTotal = 0;
 			uint32_t numNacksSentTotal = 0;
 
-			if (m_packets.empty())
+			CPacket ackPacket(EPacketType::ReplicationAck);
+			CBitStream& stream = ackPacket.GetStream();
+			CSerializedStreamWriter writer(stream);
+
+			SAckHeader ackHeader;
+			ackHeader.m_seqLastRead = 0;
+			ackHeader.m_sequenceBase = 0;
+			ackHeader.m_numAcksAndNacks = 0;
+			SSerializedMetaData<SAckHeader>::VisitStruct(writer, ackHeader);
+
+			const size_t remainingBits = stream.GetBufferBits() - stream.GetBitPos();
+			const size_t maxAckBits = std::max<size_t>(
+				2,
+				std::min<size_t>(static_cast<size_t>(m_config->max_ack_bits_per_packet.GetValue()), remainingBits));
+			const uint32_t maxAckPackets = std::max<uint32_t>(1u, static_cast<uint32_t>(m_config->max_ack_packets.GetValue()));
+
+			uint16_t numAcksInPacket = 0;
+			uint16_t numNacksInPacket = 0;
+			size_t bitsWritten = 0;
+
+			for (const SRecvPacket& packet : m_packets)
 			{
-				CPacket ackPacket(EPacketType::ReplicationAck);
-				CBitStream& stream = ackPacket.GetStream();
-				CSerializedStreamWriter writer(stream);
+				CRY_ASSERT(packet.m_sequence == m_seqBegin + numAcksSentTotal + numAcksInPacket + numNacksSentTotal + numNacksInPacket);
 
-				SAckHeader ackHeader;
-				ackHeader.m_seqLastRead = m_seqConsumed;
-				ackHeader.m_sequenceBase = m_seqConsumed + 1;
-				ackHeader.m_numAcksAndNacks = 1;
-				SSerializedMetaData<SAckHeader>::VisitStruct(writer, ackHeader);
-				stream.WriteBit(false);
-
-				if (channel.SendEncrypted(ackPacket) == ESocketResult::eSR_Ok)
+				const bool received = packet.m_received != 0;
+				stream.WriteBit(received);
+				if (received)
 				{
-					++numAckPacketsSent;
-					++numNacksSentTotal;
-					totalAckBytesSent += ackPacket.GetSendInfo().m_numBytes + 94;
+					stream.WriteBit(packet.m_resend != 0);
+					++numAcksInPacket;
+					bitsWritten += 2;
 				}
-			}
-			else
-			{
-				const size_t totalQueued = m_packets.size();
-				const uint32_t maxAckPackets = std::max<uint32_t>(1u, static_cast<uint32_t>(m_config->max_ack_packets.GetValue()));
-				size_t packetIndex = 0;
-
-				while (packetIndex < totalQueued && numAckPacketsSent < maxAckPackets)
+				else
 				{
-					CPacket ackPacket(EPacketType::ReplicationAck);
-					CBitStream& stream = ackPacket.GetStream();
-					CSerializedStreamWriter writer(stream);
+					++numNacksInPacket;
+					++bitsWritten;
+				}
 
-					const size_t headerStartBitPos = stream.GetBitPos();
-					SAckHeader ackHeader;
-					SSerializedMetaData<SAckHeader>::VisitStruct(writer, ackHeader);
-					const size_t payloadStartBitPos = stream.GetBitPos();
-
-					const size_t remainingBits = stream.GetBufferBits() - payloadStartBitPos;
-					const size_t maxAckBits = std::max<size_t>(
-						2,
-						std::min<size_t>(static_cast<size_t>(m_config->max_ack_bits_per_packet.GetValue()), remainingBits));
-
-					const CSequenceNumber<uint32_t> sequenceBase = m_packets[packetIndex].m_sequence;
-					uint16_t numAcksInPacket = 0;
-					uint16_t numNacksInPacket = 0;
-					size_t bitsWritten = 0;
-
-					while (packetIndex < totalQueued && bitsWritten + 2 <= maxAckBits)
-					{
-						const SRecvPacket& recv = m_packets[packetIndex];
-						const bool received = recv.m_received != 0;
-						stream.WriteBit(received);
-						if (received)
-						{
-							stream.WriteBit(recv.m_resend != 0);
-							++numAcksInPacket;
-							bitsWritten += 2;
-						}
-						else
-						{
-							++numNacksInPacket;
-							++bitsWritten;
-						}
-						++packetIndex;
-					}
-
+				if (bitsWritten + 2 >= maxAckBits)
+				{
 					const size_t endBitPos = stream.GetBitPos();
-					stream.SetBitPos(headerStartBitPos);
+					stream.SetBitPos(0);
 					ackHeader.m_seqLastRead = m_seqConsumed;
-					ackHeader.m_sequenceBase = sequenceBase;
+					ackHeader.m_sequenceBase = m_seqBegin + numAcksSentTotal + numNacksSentTotal;
 					ackHeader.m_numAcksAndNacks = numAcksInPacket + numNacksInPacket;
 					SSerializedMetaData<SAckHeader>::VisitStruct(writer, ackHeader);
 					stream.SetBitPos(endBitPos);
@@ -513,9 +487,65 @@ namespace cig
 					++numAckPacketsSent;
 					numAcksSentTotal += numAcksInPacket;
 					numNacksSentTotal += numNacksInPacket;
-					totalAckBytesSent += ackPacket.GetSendInfo().m_numBytes + 94;
+					totalAckBytesSent += ackPacket.GetSendInfo().m_numBytes;
+					numAcksInPacket = 0;
+					numNacksInPacket = 0;
+					bitsWritten = 0;
+
+					if (numAckPacketsSent >= maxAckPackets)
+					{
+						break;
+					}
+
+					ackPacket.ResetForSend(ackPacket.GetFrameType());
+					ackHeader.m_seqLastRead = 0;
+					ackHeader.m_sequenceBase = 0;
+					ackHeader.m_numAcksAndNacks = 0;
+					SSerializedMetaData<SAckHeader>::VisitStruct(writer, ackHeader);
 				}
 			}
+
+			if (numAcksInPacket + numNacksInPacket > 0)
+			{
+				CRY_ASSERT(numAckPacketsSent < maxAckPackets);
+
+				const size_t endBitPos = stream.GetBitPos();
+				stream.SetBitPos(0);
+				ackHeader.m_seqLastRead = m_seqConsumed;
+				ackHeader.m_sequenceBase = m_seqBegin + numAcksSentTotal + numNacksSentTotal;
+				ackHeader.m_numAcksAndNacks = numAcksInPacket + numNacksInPacket;
+				SSerializedMetaData<SAckHeader>::VisitStruct(writer, ackHeader);
+				stream.SetBitPos(endBitPos);
+
+				if (channel.SendEncrypted(ackPacket) == ESocketResult::eSR_Ok)
+				{
+					++numAckPacketsSent;
+					numAcksSentTotal += numAcksInPacket;
+					numNacksSentTotal += numNacksInPacket;
+					totalAckBytesSent += ackPacket.GetSendInfo().m_numBytes;
+				}
+			}
+
+			if (m_packets.empty())
+			{
+				CRY_ASSERT(numAckPacketsSent == 0);
+
+				stream.SetBitPos(0);
+				ackHeader.m_seqLastRead = m_seqConsumed;
+				ackHeader.m_sequenceBase = m_seqConsumed + 1;
+				ackHeader.m_numAcksAndNacks = 1;
+				SSerializedMetaData<SAckHeader>::VisitStruct(writer, ackHeader);
+				stream.WriteBit(false);
+
+				if (channel.SendEncrypted(ackPacket) == ESocketResult::eSR_Ok)
+				{
+					numNacksSentTotal = 1;
+					numAckPacketsSent = 1;
+					totalAckBytesSent = ackPacket.GetSendInfo().m_numBytes;
+				}
+			}
+
+			totalAckBytesSent += 94ull * numAckPacketsSent;
 
 			{
 				CStats::CScopedStatsWriter statsScope = m_stats->StatsWriterScope();

@@ -65,6 +65,7 @@ struct SEntityGraphServiceRequest_Bury
 
 struct SEntityGraphServiceRequest_Stow
 {
+	static const char* GetRequestName() { return "Stow"; }
 	static void SerializeCreateInventoryArguments(sc::external::services::entitygraph::v1::CreateInventoryArguments* inventoryArguments, const SInventoryConfiguration& inventoryConfig);
 	void Generate(sc::internal::services::entitygraph::v1::StowRequest& stowRequest);
 	void Complete(CEntityGraphService& egService, sc::internal::services::entitygraph::v1::StowResponse&& response, bool bSuccess, const CigError& status) const;
@@ -79,6 +80,8 @@ struct SEntityGraphServiceRequest_Stow
 template <typename TRequest>
 struct SEntityGraphServiceRequest_Batched
 {
+	static const char* GetRequestName() { return TRequest::GetRequestName(); }
+
 	template <typename TProtoRequest>
 	void Generate(TProtoRequest& batchRequest)
 	{
@@ -175,6 +178,7 @@ struct SEntityGraphServiceQuery_ZoneHosts : public SEntityGraphServiceQuery
 {
 	using SEntityGraphServiceQuery::SEntityGraphServiceQuery;
 
+	static const char* GetRequestName() { return "QueryZoneHosts"; }
 	void Generate(sc::internal::services::entitygraph::v1::EntityQueryStreamRequest& entityQueryRequest);
 	void Complete(CEntityGraphService& egService, sc::internal::services::entitygraph::v1::EntityQueryStreamResponse&& response, bool bSuccess, const CigError& status);
 };
@@ -183,6 +187,7 @@ struct SEntityGraphServiceQuery_StreamingGroup : public SEntityGraphServiceQuery
 {
 	using SEntityGraphServiceQuery::SEntityGraphServiceQuery;
 
+	static const char* GetRequestName() { return "QueryStreamingGroup"; }
 	void Generate(sc::internal::services::entitygraph::v1::EntityQueryStreamRequest& entityQueryRequest);
 	void Complete(CEntityGraphService& egService, sc::internal::services::entitygraph::v1::EntityQueryStreamResponse&& response, bool bSuccess, const CigError& status);
 };
@@ -191,6 +196,7 @@ struct SEntityGraphServiceQuery_UniverseUnstreamables : public SEntityGraphServi
 {
 	using SEntityGraphServiceQuery::SEntityGraphServiceQuery;
 
+	static const char* GetRequestName() { return "QueryUniverseUnstreamables"; }
 	void Generate(sc::internal::services::entitygraph::v1::EntityQueryStreamRequest& entityQueryRequest);
 	void Complete(CEntityGraphService& egService, sc::internal::services::entitygraph::v1::EntityQueryStreamResponse&& response, bool bSuccess, const CigError& status);
 };

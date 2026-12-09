@@ -30,15 +30,15 @@ public:
 	virtual void Bury(CigPODWeakPtr<const CReplicatedEntity> pRootRepEnt, const eastl::span<CigPODWeakPtr<const CReplicatedEntity>>& destroyEntities) override;
 	virtual void SendChangeAuthority(const eastl::span<CigPODWeakPtr<const CReplicatedEntity>>& replicatedEntities, bool bHasAuthority) override;
 
-	void SaveReplicationModel(ISaveGameSerializerHelper& helper);
+	void SaveReplicationModel(ISaveGameSerializerHelper& helper) const;
 	void LoadReplicationModel(CReplicationLayer& layer, ISaveGameSerializerHelper& helper);
 
 private:
 	explicit CReplicationViewSaveGame(IReplicationModel* pReplicationModel);
 	virtual ~CReplicationViewSaveGame() override = default;
 
-	void SaveReplicationModelRecursively(ISaveGameSerializerHelper& helper, CigPODWeakPtr<const CReplicatedEntity> pRepEnt);
-	void SaveReplicatedEntityData(ISaveGameSerializerHelper& helper, CigPODWeakPtr<const CReplicatedEntity> pRepEnt);
+	void SaveReplicationModelRecursively(ISaveGameSerializerHelper& helper, CigPODWeakPtr<const CReplicatedEntity> pRepEnt) const;
+	void SaveReplicatedEntityData(ISaveGameSerializerHelper& helper, CigPODWeakPtr<const CReplicatedEntity> pRepEnt) const;
 	void LoadBindParamsFromSerializer(std::vector<SNetworkBindParams, TempAllocator<SNetworkBindParams>>& bindParams, ISaveGameSerializerHelper& helper);
 
 	static CReplicationViewSaveGame* s_replicationViewSaveGameInstance;

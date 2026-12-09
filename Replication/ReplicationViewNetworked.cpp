@@ -1840,7 +1840,7 @@ CigOptionalErrorResult<SDisconnectionInfo> CReplicationViewNetworked::RecvMsgFor
 	}
 
 	EntityId targetEntity;
-	SSerializedMetaData<EntityId>::AcceptVisitor(reader, "targetEntity", targetEntity);
+	SSerializedMetaData<EntityId>::AcceptVisitor(reader, "EntityId", targetEntity);
 	m_pReplicationModel->RecvDebugForceRebindEntity(targetEntity, weak_from_this());
 	return CigOptionalErrorResult<SDisconnectionInfo>(SUCCESS);
 }
@@ -3970,9 +3970,8 @@ CigOptionalErrorResult<SDisconnectionInfo> CReplicationViewNetworked::RecvMsgTok
 
 		return SDisconnectionInfo(
 			30071,
-			"Client requested a server-only token, indicator of a hacked client entityId=%llu tokenId=%u",
-			entityId.GetValue(),
-			requestParams.m_tokenId);
+			"Client requested a server-only token, indicator of a hacked client entityId=%llu",
+			"tokenId=%u");
 	}
 
 	return CigOptionalErrorResult<SDisconnectionInfo>(SUCCESS);
@@ -4231,6 +4230,33 @@ void CReplicationViewNetworked::SendBindBatchAddBind(
 				cigTraceFld_ulong<cigTraceFldDef_UInt>(pEntity->GetFlags(), "Flags"),
 				cigTraceFld_entityId<cigTraceFldDef_EntityId>(parentEntityId));
 		}
+	}
+
+	if (CNetCVars::Get().net_debug_network_spawn_batch > 1)
+	{
+		const SReplicatedEntityLookupId lookupId = pRepEnt.IsValid()
+			? pEntity->GetLookupId()
+			: SReplicatedEntityLookupId::INVALID_LOOKUPID;
+
+		cigTrace(
+			static_cast<ESeverity>(7),
+			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(52), static_cast<ETraceTag>(129), static_cast<ETraceTag>(151) },
+			"Send Bind Batch Add Bind",
+			"$$($$) for entity - batch=$$ ViewName=\"$$\" connection={$$, $$} node_id=$$ playerGEID=$$ sessionId=\"$$\" entityId=$$, lookupId={$$, $$}, className=\"$$\", classCrc=$$",
+			cigTraceFld_text<cigTraceFldDef_Name>("BindBatchAddBind"),
+			static_cast<unsigned int>(ENetMsgType::BindBatchAddBind),
+			cigTraceFld_ulong<cigTraceFldDef_UInt>(batchId, "batchId"),
+			cigTraceFld_text<cigTraceFldDef_Name>(m_name.c_str()),
+			cigTraceFld_ulong<cigTraceFldDef_UInt>(m_connectionId.m_index),
+			cigTraceFld_ulong<cigTraceFldDef_UInt>(m_connectionId.m_salt),
+			cigTraceFld_cryGuid<cigTraceFldDef_NetworkNodeId>(GetRemoteNetworkNodeId().m_val),
+			cigTraceFld_entityId<cigTraceFldDef_PlayerId>(m_connectionInfo.m_playerGEID),
+			cigTraceFld_text<cigTraceFldDef_SessionId>(m_connectionInfo.m_sessionGuid.c_str()),
+			cigTraceFld_entityId<cigTraceFldDef_EntityId>(pRepEntView.Get()->GetEntityId()),
+			cigTraceFld_ulong<cigTraceFldDef_UInt>(lookupId.GetIndex()),
+			cigTraceFld_ulong<cigTraceFldDef_UInt>(lookupId.GetSalt()),
+			cigTraceFld_text<cigTraceFldDef_Text>(pRepEnt.IsValid() ? pEntity->GetClass()->m_name : "<No Replicated Entity>"),
+			cigTraceFld_ulong<cigTraceFldDef_UInt>(pRepEnt.IsValid() ? pEntity->GetClassCRC() : 0u));
 	}
 }
 
@@ -4531,6 +4557,15 @@ bool CReplicationViewNetworked::BindBatchAsyncSpawnsCompleted(unsigned int batch
 							cigTraceFld_ulong<cigTraceFldDef_UInt>(pEntity->GetClassCRC()));
 					}
 				}
+				else
+				{
+					cigTrace(
+						static_cast<ESeverity>(7),
+						{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(129), static_cast<ETraceTag>(151), static_cast<ETraceTag>(52) },
+						"Async Spawns Validation (Missing Entity)",
+						"Replicated entity that is part of a completing spawn batch does not exist. This could mean that we never sent a ChangeLayout for this entity. BatchId[$$]",
+						pBatchData->m_batchId);
+				}
 			}
 		}
 	}
@@ -4696,6 +4731,34 @@ CigOptionalErrorResult<SDisconnectionInfo> CReplicationViewNetworked::RecvMsgBin
 				pViewPtr->SetBlockedBindBatch(std::weak_ptr<SBindBatchData>());
 				CRY_ASSERT(pBatchData->m_numReplicatedEntitiesNotReady > 0);
 				--pBatchData->m_numReplicatedEntitiesNotReady;
+			}
+
+			if (pRepEnt.IsValid() && pRepEnt.Get()->HasFlags(ENTITY_FLAG_PLAYER))
+			{
+				const CReplicatedEntity* pEntity = pRepEnt.Get();
+				if (m_connectionInfo.m_remoteHostType == EHostType::GameServer || m_connectionInfo.m_playerGEID == pEntity->GetEntityId())
+				{
+					const CigPODWeakPtr<const CReplicatedEntity> pParentRepEnt = pEntity->GetParent();
+					const EntityId parentEntityId = pParentRepEnt.IsValid() ? pParentRepEnt.Get()->GetEntityId() : pEntity->GetParentId();
+					cigTrace(
+						static_cast<ESeverity>(5),
+						{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(52), static_cast<ETraceTag>(129), static_cast<ETraceTag>(135) },
+						"Recv Async Spawns Completed Player",
+						"Async Spawns Completed received for player in batch $$ ViewName=\"$$\" connection={$$, $$} node_id=$$ playerGEID=$$ sessionId=\"$$\"  entityId=$$, className=\"$$\", classCrc=$$, attachmentType=$$, flags=$$, parentEntityId=$$",
+						cigTraceFld_ulong<cigTraceFldDef_UInt>(batchId, "batchId"),
+						cigTraceFld_text<cigTraceFldDef_Name>(m_name.c_str()),
+						cigTraceFld_ulong<cigTraceFldDef_UInt>(m_connectionId.m_index),
+						cigTraceFld_ulong<cigTraceFldDef_UInt>(m_connectionId.m_salt),
+						cigTraceFld_cryGuid<cigTraceFldDef_NetworkNodeId>(GetRemoteNetworkNodeId().m_val),
+						cigTraceFld_entityId<cigTraceFldDef_PlayerId>(m_connectionInfo.m_playerGEID),
+						cigTraceFld_text<cigTraceFldDef_SessionId>(m_connectionInfo.m_sessionGuid.c_str()),
+						cigTraceFld_entityId<cigTraceFldDef_EntityId>(pEntity->GetEntityId()),
+						cigTraceFld_text<cigTraceFldDef_Text>(pEntity->GetClass()->m_name),
+						cigTraceFld_ulong<cigTraceFldDef_UInt>(pEntity->GetClassCRC()),
+						cigTraceFld_ulong<cigTraceFldDef_UInt>(pEntity->GetParentAttachId()),
+						cigTraceFld_ulong<cigTraceFldDef_UInt>(pEntity->GetFlags(), "Flags"),
+						cigTraceFld_entityId<cigTraceFldDef_EntityId>(parentEntityId));
+				}
 			}
 		}
 		else
@@ -5116,8 +5179,7 @@ CigOptionalErrorResult<SDisconnectionInfo> CReplicationViewNetworked::RecvMsgUnb
 				cigTraceFld_entityId<cigTraceFldDef_EntityId>(parentEntityId));
 		}
 
-		pEntity->ForEachUntil(
-			&CReplicatedEntity::IsReplicationRoot,
+		pEntity->ForEachUntil<&CReplicatedEntity::IsReplicationRoot>(
 			[this, &batch](const CigPODWeakPtr<const CReplicatedEntity>& pChildRepEnt) -> bool
 			{
 				const CigPODWeakPtr<CReplicatedEntityView> pChildView = GetReplicatedEntityView(pChildRepEnt.Get()->GetEntityId());

@@ -82,7 +82,7 @@ unsigned int CReplicationViewGame::GetReplicationViewEvents() const
 
 SNetworkNodeId CReplicationViewGame::GetRemoteNetworkNodeId() const
 {
-	return CNetwork::Get()->GetNetworkNodeId();
+	return CNetwork::Get()->GetLocalNetworkNodeId();
 }
 
 EntityId CReplicationViewGame::GetClientPlayerEntityId() const
@@ -99,26 +99,11 @@ bool CReplicationViewGame::Bind(const std::vector<eastl::span<CigPODWeakPtr<cons
 		return false;
 	}
 
-	CGameContextProxy* pGameContextProxy = m_pReplicationModel->GetGameContextProxy();
-	if (pGameContextProxy == nullptr)
-	{
-		return false;
-	}
-
-	const EHostType localHostType = m_pReplicationModel->GetLocalHostType();
-	const EntityId localClientPlayerId = CNetwork::Get()->GetLocalClientPlayerId();
-
-	std::vector<eastl::span<CigPODWeakPtr<const CReplicatedEntity>>, TempAllocator<eastl::span<CigPODWeakPtr<const CReplicatedEntity>>>> boundBatches;
-	std::vector<CigPODWeakPtr<const CReplicatedEntity>, TempAllocator<CigPODWeakPtr<const CReplicatedEntity>>> boundEntities;
+	const unsigned int batchId = m_nextBatchId++;
+	m_pReplicationModel->RecvBindBatchBegin(batchId, GetConnectionId());
 
 	for (const eastl::span<CigPODWeakPtr<const CReplicatedEntity>>& span : batches)
 	{
-		if (span.empty())
-		{
-			continue;
-		}
-
-		const size_t startOffset = boundEntities.size();
 		for (const CigPODWeakPtr<const CReplicatedEntity>& pRepEnt : span)
 		{
 			CigPODWeakPtr<CReplicatedEntityView> pRepEntView = CreateEntityView(pRepEnt);
@@ -126,7 +111,7 @@ bool CReplicationViewGame::Bind(const std::vector<eastl::span<CigPODWeakPtr<cons
 			{
 				pRepEntView->SetBindState(CReplicatedEntityView::EBindState::Bound);
 
-				if (pRepEnt->IsPlayer() && (localHostType == EHostType::GameServer || pRepEntView->GetEntityId() == localClientPlayerId))
+				if (pRepEnt->IsPlayer() && (m_pReplicationModel->GetLocalHostType() == EHostType::GameServer || pRepEntView->GetEntityId() == CNetwork::Get()->GetLocalClientPlayerId()))
 				{
 					cigTrace(
 						static_cast<ESeverity>(5),
@@ -140,23 +125,17 @@ bool CReplicationViewGame::Bind(const std::vector<eastl::span<CigPODWeakPtr<cons
 						cigTraceFld_uint("Flags", static_cast<unsigned int>(pRepEnt->GetFlags())),
 						cigTraceFld_entityId<cigTraceFldDef_EntityId>(pRepEnt->GetParentEntity().IsValid() ? pRepEnt->GetParentEntity()->GetEntityId() : pRepEnt->GetParentEntityId()));
 				}
+			}
 
-				boundEntities.push_back(pRepEnt);
+			CGameContextProxy* pGameContextProxy = m_pReplicationModel->GetGameContextProxy();
+			if (pGameContextProxy != nullptr && (!pRepEnt->HasFlags(ENTITY_FLAG_OBJECT_CONTAINER_SPAWNED) || pRepEnt->GetParent().IsValid()))
+			{
+				pGameContextProxy->RecvBindBatchAddBind(batchId, GetConnectionId(), pRepEnt);
 			}
 		}
-
-		if (boundEntities.size() > startOffset)
-		{
-			boundBatches.push_back(eastl::span<CigPODWeakPtr<const CReplicatedEntity>>(&boundEntities[startOffset], boundEntities.size() - startOffset));
-		}
 	}
 
-	if (!boundBatches.empty())
-	{
-		const unsigned int batchId = pGameContextProxy->BindReplicationGroups(boundBatches, localHostType == EHostType::Replicant);
-		return batchId != 0;
-	}
-
+	m_pReplicationModel->RecvBindBatchWaitingForAsyncSpawns(batchId, GetConnectionId());
 	return true;
 }
 
@@ -302,10 +281,6 @@ void CReplicationViewGame::SendStreamingBubbleRemove(const CryGUID& bubbleId)
 	if (it != m_ownedBubbleIds.end())
 	{
 		m_ownedBubbleIds.erase(it);
-	}
-	else
-	{
-		CRY_ASSERT_MESSAGE(false, "Streaming bubble id not found in m_ownedBubbleIds");
 	}
 }
 

@@ -28,7 +28,7 @@
 #include "Replication/ReplicatedEntityClassRegistry.h"
 #include "Replication/ReplicatedEntityLookupId.h"
 #include "Replication/ReplicationDefs.h"
-#include "Gateway/SequenceNumber.h"
+#include <Network/SequenceNumber.h>
 #include "Serialized/SerializedBuffer.h"
 #include "Serialized/SerializedEntityLayout.h"
 #include "Services/StarHashService.h"

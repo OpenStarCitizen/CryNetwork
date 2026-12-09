@@ -3,7 +3,7 @@
 #include <cstdint>
 
 #include "CryEntitySystem/IEntity.h"
-#include "Gateway/SequenceNumber.h"
+#include <Network/SequenceNumber.h>
 #include "Replication/HostType.h"
 
 using TReplicatedEntityModifiers = uint16_t;
@@ -88,8 +88,8 @@ enum class EGameNetMsgSendMode
 
 enum class EMeshReadyState
 {
-	Invalid = 0,
-	NotReady = 1,
+	NoPlayer = 0,
+	NeverAssigned = 1,
 	WaitingForServer = 2,
 	Ready = 3,
 };

@@ -311,8 +311,10 @@ namespace cig
 
 		void CStats::SThreadLocalStore::UpdateMetrics()
 		{
+			CIG_PROFILE_FUNCTION(PROFILE_NETWORK);
 			const SRMQStatsConfig& rConfig = gEnv->pStartupConfig->GetConfig<SRMQStatsConfig>();
 			const int spinLockLoops = rConfig.spin_lock_loops.m_value;
+			uint32_t numProcessed = 0;
 
 			for (uint32_t hostTypeIndex = 0; hostTypeIndex < 4; ++hostTypeIndex)
 			{
@@ -333,6 +335,7 @@ namespace cig
 					const uint32_t readIndex = oldState & kBufferIndexMask;
 					accumulated.Accumulate(pStore->m_stats[readIndex]);
 					std::memset(&pStore->m_stats[readIndex], 0, sizeof(SStatsStore));
+					++numProcessed;
 
 					if ((oldState & kDeleteMeBit) != 0)
 					{
@@ -346,6 +349,8 @@ namespace cig
 					rMetrics.Update(accumulated);
 				}
 			}
+
+			CIG_PROFILE_TAG("Processed: ", numProcessed);
 		}
 
 		CStats::CScopedWriter::CScopedWriter(SStatsData& data, SInterlockedLinkedListHeader& dirtyListHead)

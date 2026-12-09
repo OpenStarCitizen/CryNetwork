@@ -14,6 +14,7 @@
 #include "Replication/IReplicationModel.h"
 #include "Replication/ReplicatedEntity.h"
 #include "Replication/ReplicatedEntityView.h"
+#include "Replication/Services/EntityGraph/Stats.h"
 #include "Replication/Services/EntityGraphService.h"
 
 namespace
@@ -21,15 +22,18 @@ namespace
 	struct SPriorityBucketInfo
 	{
 		unsigned int m_filterFlags;
+		const char* m_szCVarName;
 		int m_registeredCVar;
 		int m_share;
 	};
 
+	bool g_priorityBucketInfosRegistered = false;
+
 	SPriorityBucketInfo g_priorityBucketInfos[3] =
 	{
-		{ 1, 10, 10 },
-		{ 2, 5, 5 },
-		{ 4, 1, 1 }
+		{ 0x50u, "net_entity_graph_priority_share_hierarchy", 50, 50 },
+		{ 0x800u, "net_entity_graph_priority_share_varaibles", 10, 10 },
+		{ 0x0u, "net_entity_graph_priority_share_other", 5, 5 }
 	};
 
 	const unsigned int g_entityGraphReplicatedViewEvents[eCVS_NUM_STATES] =
@@ -56,7 +60,7 @@ namespace
 
 	void OnPriorityShareChanged(ICVar* pCVar)
 	{
-		int commonGcd = g_priorityBucketInfos[2].m_share;
+		int commonGcd = std::max(1, g_priorityBucketInfos[2].m_registeredCVar);
 		for (int i = 0; i < 2; ++i)
 		{
 			const int val = std::max(1, g_priorityBucketInfos[i].m_registeredCVar);
@@ -133,25 +137,22 @@ CReplicationViewEntityGraph::CReplicationViewEntityGraph(IReplicationModel* pRep
 		}
 	});
 
-	if (gEnv->pConsole != nullptr)
+	if (!g_priorityBucketInfosRegistered)
 	{
-		ICVar* pShare0 = gEnv->pConsole->GetCVar("net_entity_graph_priority_share_0");
-		if (pShare0 != nullptr)
+		g_priorityBucketInfosRegistered = true;
+		for (int i = 0; i < 3; ++i)
 		{
-			g_priorityBucketInfos[0].m_registeredCVar = pShare0->GetIVal();
-			pShare0->SetOnChangeCallback(&OnPriorityShareChanged);
-		}
-		ICVar* pShare1 = gEnv->pConsole->GetCVar("net_entity_graph_priority_share_1");
-		if (pShare1 != nullptr)
-		{
-			g_priorityBucketInfos[1].m_registeredCVar = pShare1->GetIVal();
-			pShare1->SetOnChangeCallback(&OnPriorityShareChanged);
-		}
-		ICVar* pShare2 = gEnv->pConsole->GetCVar("net_entity_graph_priority_share_2");
-		if (pShare2 != nullptr)
-		{
-			g_priorityBucketInfos[2].m_registeredCVar = pShare2->GetIVal();
-			pShare2->SetOnChangeCallback(&OnPriorityShareChanged);
+			CRY_ASSERT(gEnv->pConsole != nullptr);
+			if (gEnv->pConsole != nullptr)
+			{
+				gEnv->pConsole->Register(
+					g_priorityBucketInfos[i].m_szCVarName,
+					&g_priorityBucketInfos[i].m_registeredCVar,
+					g_priorityBucketInfos[i].m_share,
+					0,
+					"The share for the named priority bucket",
+					&OnPriorityShareChanged);
+			}
 		}
 		OnPriorityShareChanged(nullptr);
 	}
@@ -267,41 +268,45 @@ void CReplicationViewEntityGraph::WriteMessages()
 	m_pEntityGraphService->ProcessPendingStowsAndBuries();
 
 	unsigned int maxMutations = CNetCVars::Get().net_entity_graph_max_mutations_per_frame;
-	for (unsigned int emptyBuckets = 0; emptyBuckets < 3 && maxMutations > 0;)
 	{
-		CThreadSafeCircularBuffer<CigPODWeakPtr<CReplicatedEntityView>>& bucket = m_priorityBuckets[m_priorityBucketIndex];
-		if (m_priorityBucketSharesRemaining == 0)
-		{
-			m_priorityBucketSharesRemaining = g_priorityBucketInfos[m_priorityBucketIndex].m_share;
-		}
+		CIG_PROFILE_SCOPE("CReplicationViewEntityGraph::WriteMessages::MutateEntities");
 
-		CigPODWeakPtr<CReplicatedEntityView> pRepEntView;
-		if (!bucket.Pop(pRepEntView))
+		for (unsigned int emptyBuckets = 0; emptyBuckets < 3 && maxMutations > 0;)
 		{
-			++emptyBuckets;
-			m_priorityBucketIndex = static_cast<uint8_t>((m_priorityBucketIndex + 1) % 3);
-			m_priorityBucketSharesRemaining = g_priorityBucketInfos[m_priorityBucketIndex].m_share;
-			continue;
-		}
-
-		emptyBuckets = 0;
-		if (pRepEntView.IsValid())
-		{
-			const uint16_t priorityMask = g_priorityBucketInfos[m_priorityBucketIndex].m_filterFlags;
-			if (m_pEntityGraphService->MutateEntity(pRepEntView, priorityMask, false))
+			CThreadSafeCircularBuffer<CigPODWeakPtr<CReplicatedEntityView>>& bucket = m_priorityBuckets[m_priorityBucketIndex];
+			if (m_priorityBucketSharesRemaining == 0)
 			{
-				--maxMutations;
-				if (m_priorityBucketSharesRemaining > 0)
+				m_priorityBucketSharesRemaining = g_priorityBucketInfos[m_priorityBucketIndex].m_share;
+			}
+
+			CigPODWeakPtr<CReplicatedEntityView> pRepEntView;
+			if (!bucket.Pop(pRepEntView))
+			{
+				++emptyBuckets;
+				m_priorityBucketIndex = static_cast<uint8_t>((m_priorityBucketIndex + 1) % 3);
+				m_priorityBucketSharesRemaining = g_priorityBucketInfos[m_priorityBucketIndex].m_share;
+				continue;
+			}
+
+			emptyBuckets = 0;
+			if (pRepEntView.IsValid())
+			{
+				const uint16_t priorityMask = g_priorityBucketInfos[m_priorityBucketIndex].m_filterFlags;
+				if (m_pEntityGraphService->MutateEntity(pRepEntView, priorityMask, false))
 				{
-					--m_priorityBucketSharesRemaining;
+					--maxMutations;
+					if (m_priorityBucketSharesRemaining > 0)
+					{
+						--m_priorityBucketSharesRemaining;
+					}
 				}
 			}
-		}
 
-		if (m_priorityBucketSharesRemaining == 0)
-		{
-			m_priorityBucketIndex = static_cast<uint8_t>((m_priorityBucketIndex + 1) % 3);
-			m_priorityBucketSharesRemaining = g_priorityBucketInfos[m_priorityBucketIndex].m_share;
+			if (m_priorityBucketSharesRemaining == 0)
+			{
+				m_priorityBucketIndex = static_cast<uint8_t>((m_priorityBucketIndex + 1) % 3);
+				m_priorityBucketSharesRemaining = g_priorityBucketInfos[m_priorityBucketIndex].m_share;
+			}
 		}
 	}
 
@@ -362,6 +367,23 @@ bool CReplicationViewEntityGraph::BindBatchAsyncSpawnsCompleted(unsigned int bat
 	return true;
 }
 
+bool CReplicationViewEntityGraph::Unbind(const eastl::span<CigPODWeakPtr<const CReplicatedEntity>>& replicatedEntities)
+{
+	CRY_ASSERT_MESSAGE(!replicatedEntities.empty(), "No entities to unbind");
+
+	const CigPODWeakPtr<const CReplicatedEntity> pRootRepEnt = replicatedEntities[0];
+	cigTrace(
+		static_cast<ESeverity>(3),
+		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50) },
+		"Streaming Unbind From EntityGraph",
+		"Replicated entity is being streaming-unbound from EntityGraph view. entityId=$$ classCRC=$$ parentId=$$",
+		pRootRepEnt->GetEntityId(),
+		pRootRepEnt->GetEntityClassCRC(),
+		pRootRepEnt->GetParentId());
+
+	return false;
+}
+
 bool CReplicationViewEntityGraph::Unbind(const std::vector<eastl::span<CigPODWeakPtr<const CReplicatedEntity>>, TempAllocator<eastl::span<CigPODWeakPtr<const CReplicatedEntity>>>>& batches)
 {
 	CIG_PROFILE_FUNCTION(PROFILE_NETWORK);
@@ -399,9 +421,30 @@ bool CReplicationViewEntityGraph::Unbind(const std::vector<eastl::span<CigPODWea
 
 void CReplicationViewEntityGraph::ProcessStowCrossShard(EntityId entityId)
 {
-	if (m_pReplicationModel != nullptr)
+	const CigPODWeakPtr<CReplicatedEntityView> pRepEntView = GetReplicatedEntityView(entityId);
+	if (pRepEntView.IsValid())
 	{
-		m_pReplicationModel->RecvCrossShardStow(entityId);
+		if (m_pReplicationModel != nullptr)
+		{
+			m_pReplicationModel->OnNotifyCrossShardStow(pRepEntView->GetReplicatedEntity());
+		}
+	}
+	else
+	{
+		const bool bHasEGView = pRepEntView.IsValid();
+		const CigPODWeakPtr<const CReplicatedEntity> pRepEnt =
+			(m_pReplicationModel != nullptr) ? m_pReplicationModel->ExternalGetReplicatedEntity(entityId) : CigPODWeakPtr<const CReplicatedEntity>();
+		const bool bHasLookupId =
+			pRepEnt.IsValid() && (pRepEnt->GetLookupId() != SReplicatedEntityLookupId::INVALID_LOOKUPID);
+
+		cigTrace(
+			static_cast<ESeverity>(6),
+			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(50), static_cast<ETraceTag>(166) },
+			"CrossShardStowRecvNotFound",
+			"Entity $$ could not be found. HasLookupId: $$, HasEGView: $$",
+			cigTraceFld_entityId<cigTraceFldDef_EntityId>(entityId),
+			cigTraceFld_boolean<cigTraceFldDef_Boolean>(bHasLookupId),
+			cigTraceFld_boolean<cigTraceFldDef_Boolean>(bHasEGView));
 	}
 }
 
@@ -507,34 +550,49 @@ void CReplicationViewEntityGraph::OnExternalEntityRemoval(const eastl::span<CigP
 			}
 			DestroyEntityView(pRepEntView);
 		}
+		else
+		{
+			cigTrace(
+				static_cast<ESeverity>(2),
+				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(50), static_cast<ETraceTag>(166) },
+				"CrossShardStowFailed",
+				"Entity $$ is not bound to the EntityGraphView. All replicated entities should be bound to the EntityGraphView",
+				cigTraceFld_entityId<cigTraceFldDef_EntityId>(entityId));
+		}
 	}
 }
 
-void CReplicationViewEntityGraph::StowFailed(EntityId entityId)
+void CReplicationViewEntityGraph::StowFailed(EntityId rootEntity, const SStowRequest& request, const char* reason)
 {
-	if (m_pReplicationModel != nullptr)
-	{
-		m_pReplicationModel->RecvStowFailed(entityId);
-	}
+	const CigError error(grpc::StatusCode::FAILED_PRECONDITION, reason);
+	m_pEntityGraphService->PushStowCompleteNotification(rootEntity, request, error);
 }
 
 void CReplicationViewEntityGraph::MarkEntityDirty(CigPODWeakPtr<CReplicatedEntityView> pRepEntView)
 {
-	if (!pRepEntView.IsValid())
+	unsigned int bucketIndex = 0;
+	for (; bucketIndex < 2; ++bucketIndex)
 	{
-		return;
-	}
-
-	const uint16_t dirtyFlags = pRepEntView->GetDirtyPriorityFlags();
-	for (int bucketIndex = 0; bucketIndex < 3; ++bucketIndex)
-	{
-		if ((dirtyFlags & g_priorityBucketInfos[bucketIndex].m_filterFlags) != 0)
+		if ((pRepEntView->GetDirtyListBitFlags() & static_cast<uint8_t>(1u << bucketIndex)) != 0)
 		{
-			m_priorityBuckets[bucketIndex].Push(pRepEntView);
+			return;
+		}
+		if ((g_priorityBucketInfos[bucketIndex].m_filterFlags & pRepEntView->GetActiveProps()) != 0)
+		{
+			break;
 		}
 	}
 
-	ScheduleWriteMessages();
+	CRY_ASSERT(bucketIndex < (sizeof(g_priorityBucketInfos) / sizeof *(g_priorityBucketInfos)));
+	const uint8_t bucketBit = static_cast<uint8_t>(1u << bucketIndex);
+	if ((pRepEntView->GetDirtyListBitFlags() & bucketBit) == 0)
+	{
+		pRepEntView->SetDirtyListBitFlags(static_cast<uint8_t>(pRepEntView->GetDirtyListBitFlags() | bucketBit));
+		if (!m_priorityBuckets[bucketIndex].try_emplace(pRepEntView))
+		{
+			CryFatalError("Increase size of ENTITY_GRAPH_VIEW_THREAD_SAFE_DIRTY_LIST_MAX_SIZE");
+		}
+	}
 }
 
 void CReplicationViewEntityGraph::SendEntityLayoutChange(CigPODWeakPtr<const CReplicatedEntity> pRepEnt)
@@ -545,13 +603,21 @@ void CReplicationViewEntityGraph::SendChangeAuthority(const eastl::span<CigPODWe
 {
 }
 
-void CReplicationViewEntityGraph::RequestViewSyncForEntity(CigPODWeakPtr<const CReplicatedEntity> pRepEnt, uint16_t flags)
+void CReplicationViewEntityGraph::RequestViewSyncForEntity(CigPODWeakPtr<const CReplicatedEntity> pRepEnt, uint16_t dirtyPropertiesFlags)
 {
-	CigPODWeakPtr<CReplicatedEntityView> pRepEntView = GetReplicatedEntityView(pRepEnt);
-	if (pRepEntView.IsValid())
+	CIG_PROFILE_FUNCTION(PROFILE_NETWORK);
+	if (!m_bDead && m_bWrite && pRepEnt.IsValid() && dirtyPropertiesFlags != 0)
 	{
-		pRepEntView->SetDirtyPriorityFlags(flags);
-		MarkEntityDirty(pRepEntView);
+		CigPODWeakPtr<CReplicatedEntityView> pRepEntView = GetReplicatedEntityView(pRepEnt);
+		if (pRepEntView.IsValid())
+		{
+			if (pRepEntView->SyncDirty(
+				dirtyPropertiesFlags,
+				static_cast<ESerializedVariableFilterFlags>(eSVF_Mask_TypeClientReplicated | eSVF_Type_Persistence)))
+			{
+				MarkEntityDirty(pRepEntView);
+			}
+		}
 	}
 }
 
@@ -618,11 +684,18 @@ void CReplicationViewEntityGraph::PullRootUnstreamables(CigResult<IContextEstabl
 			if (responseCode == EEntityGraphResponseCode::Success)
 			{
 				taskResult = CigResult<IContextEstablishTask::EResult, SDisconnectionInfo>::MakeSuccess(IContextEstablishTask::EResult::Finished);
-				return true;
+				return false;
 			}
 
+			cigTrace(
+				static_cast<ESeverity>(3),
+				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113) },
+				"PullRootUnstreamables",
+				"An error occurred whilst querying for universe unstreamable entities. Cause={$$}",
+				static_cast<int>(responseCode));
+
 			taskResult = CigResult<IContextEstablishTask::EResult, SDisconnectionInfo>::MakeError(
-				SDisconnectionInfo(41023, "Failed to pull universe unstreamables from EntityGraph (%d)", static_cast<int>(responseCode)));
+				SDisconnectionInfo(41025, "An error occurred whilst querying for universe unstreamable entities. Cause=%hhu", static_cast<uint8_t>(responseCode)));
 			return false;
 		});
 }
@@ -631,6 +704,7 @@ void CReplicationViewEntityGraph::PullZoneHosts(const std::vector<EntityId>& zon
 {
 	CIG_PROFILE_FUNCTION(PROFILE_NETWORK);
 
+	const EntityId firstZoneHostId = zoneHosts.empty() ? INVALID_ENTITYID : zoneHosts.front();
 	m_pEntityGraphService->RequestZoneHosts(
 		zoneHosts,
 		[this](CigPODWeakPtr<CReplicatedEntity> pRepEnt, SQueryMetadata& metadata)
@@ -640,16 +714,24 @@ void CReplicationViewEntityGraph::PullZoneHosts(const std::vector<EntityId>& zon
 				m_pReplicationModel->OnEntityGraphEntityLoaded(pRepEnt);
 			}
 		},
-		[&taskResult](EEntityGraphResponseCode responseCode) -> bool
+		[firstZoneHostId, &taskResult](EEntityGraphResponseCode responseCode) -> bool
 		{
 			if (responseCode == EEntityGraphResponseCode::Success)
 			{
 				taskResult = CigResult<IContextEstablishTask::EResult, SDisconnectionInfo>::MakeSuccess(IContextEstablishTask::EResult::Finished);
-				return true;
+				return false;
 			}
 
+			cigTrace(
+				static_cast<ESeverity>(3),
+				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113) },
+				"PullZoneHosts",
+				"An error occurred whilst recursively querying for static system zone hosts. EntityId={$$} Cause={$$}",
+				firstZoneHostId,
+				static_cast<int>(responseCode));
+
 			taskResult = CigResult<IContextEstablishTask::EResult, SDisconnectionInfo>::MakeError(
-				SDisconnectionInfo(41023, "Failed to pull zone hosts from EntityGraph (%d)", static_cast<int>(responseCode)));
+				SDisconnectionInfo(41026, "An error occurred whilst recursively querying for static system zone hosts. EntityId=%llu Cause=%hhu", firstZoneHostId.GetValue(), static_cast<uint8_t>(responseCode)));
 			return false;
 		});
 }
@@ -658,9 +740,9 @@ void CReplicationViewEntityGraph::PullActivatedSubTree(EntityId entityId, const 
 {
 	CIG_PROFILE_FUNCTION(PROFILE_NETWORK);
 
-	m_pEntityGraphService->RequestSubTree(
+	const cig::eg::EQueryType queryType = (inventoryId == SInventoryId::INVALID) ? cig::eg::ECreationQuery : cig::eg::EUnstowQuery;
+	m_pEntityGraphService->RequestStreamingGroup(
 		entityId,
-		inventoryId,
 		[this, inventoryId](CigPODWeakPtr<CReplicatedEntity> pRepEnt, SQueryMetadata& metadata)
 		{
 			if (pRepEnt.IsValid() && m_pReplicationModel != nullptr)
@@ -671,7 +753,8 @@ void CReplicationViewEntityGraph::PullActivatedSubTree(EntityId entityId, const 
 		[entityId](EEntityGraphResponseCode responseCode) -> bool
 		{
 			return responseCode == EEntityGraphResponseCode::Success;
-		});
+		},
+		queryType);
 }
 
 void CReplicationViewEntityGraph::CreateActivationListener()

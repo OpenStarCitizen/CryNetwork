@@ -4,9 +4,12 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <utility>
 #include <vector>
 
+#include <CryCore/Memory/TempAllocator.h>
+#include <CryThreading/CigBackgroundWork.h>
 #include "CryAssert.h"
 #include "CrySystem/File/CigFileIO.h"
 #include "CrySystem/ISystem.h"
@@ -79,22 +82,26 @@ void CStarHashService::OnStreamingGroupCreated(
 
 	CryAutoLock<CIGCriticalSection> streamingLock(m_StreamingLock);
 
-	const cig::phmap_adapter::node_hash_map<EntityId, SStreamingGroupHostData, cig::hash<EntityId>, cig::equal_to<EntityId>, eastl::allocator>::const_iterator itExisting =
+	const cig::phmap_adapter::node_hash_map<EntityId, SStreamingGroupHostData, cig::hash<EntityId>, cig::equal_to<EntityId>, eastl::allocator>::const_iterator it =
 		m_StreamingGroupsPerHost.find(pReplicatedEntity->GetEntityId());
-	CRY_ASSERT_MESSAGE(
-		itExisting == m_StreamingGroupsPerHost.end(),
-		"StreamingGroup entity %llu (%s, host %llu, unstreamable=%d, alwaysStreamedIn=%d, bound=%d, flags=0x%x, parent=%llu, root=%llu, starHash=(%llu,%llu)) already exists in m_StreamingGroupsPerHost",
-		static_cast<uint64_t>(pReplicatedEntity->GetEntityId()),
-		pReplicatedEntity->GetEntityClassName(),
-		static_cast<uint64_t>(nHostEntityId),
-		pReplicatedEntity->IsUnstreamable() ? 1 : 0,
-		pReplicatedEntity->IsAlwaysStreamedIn() ? 1 : 0,
-		bIsBoundToAnyView ? 1 : 0,
-		pReplicatedEntity->GetFlags().Get(),
-		static_cast<uint64_t>(pReplicatedEntity->GetParentId()),
-		pReplicatedEntity->IsStreamingGroupRoot() ? 1ull : 0ull,
-		rStarHash.nValue0,
-		rStarHash.nValue1);
+	if (it != m_StreamingGroupsPerHost.end())
+	{
+		const CigPODWeakPtr<const CReplicatedEntity> pParentHost = pReplicatedEntity->GetParent();
+		const CigPODWeakPtr<CReplicatedEntity> pOldHost = it->second.pHostReplicatedEntity_DebugOnly;
+		CRY_ASSERT_MESSAGE(
+			it == m_StreamingGroupsPerHost.end(),
+			"Streaming group already exists somehow even though it shouldn't? refCount=%u, entityId=%llu, entityName=%s, entityClass=%s, currentHostId=%llu, currentHostName=%s, currentHostClass=%s oldHostId=%llu, oldHostName=%s, oldHostClass=%s",
+			it->second.nRefCount_ChildStreamingGroupHostData,
+			static_cast<uint64_t>(pReplicatedEntity->GetEntityId()),
+			pReplicatedEntity->GetName(),
+			pReplicatedEntity->GetEntityClassName(),
+			pParentHost.IsValid() ? static_cast<uint64_t>(pParentHost->GetEntityId()) : 0ull,
+			pParentHost.IsValid() ? pParentHost->GetName() : "No Parent",
+			pParentHost.IsValid() ? pParentHost->GetEntityClassName() : "No Parent",
+			pOldHost.IsValid() ? static_cast<uint64_t>(pOldHost->GetEntityId()) : 0ull,
+			pOldHost.IsValid() ? pOldHost->GetName() : "Unknown",
+			pOldHost.IsValid() ? pOldHost->GetEntityClassName() : "Unknown");
+	}
 
 	InsertIntoStarHashTree(pReplicatedEntity, nHostEntityId, bIsBoundToAnyView);
 }
@@ -280,9 +287,7 @@ void CStarHashService::InsertIntoStarHashTree(
 
 			const cig::phmap_adapter::node_hash_map<EntityId, SStreamingGroupHostData, cig::hash<EntityId>, cig::equal_to<EntityId>, eastl::allocator>::iterator itGrandparentHost =
 				m_StreamingGroupsPerHost.find(pParentHost->GetParentId());
-			CRY_ASSERT_MESSAGE(
-				itGrandparentHost != m_StreamingGroupsPerHost.end(),
-				"itGrandparentHost != m_StreamingGroupsPerHost.end()");
+			CRY_ASSERT(itGrandparentHost != m_StreamingGroupsPerHost.end());
 
 			itGrandparentHost->second.pRadixTree->UpdateCachedChildStreamingGroupHostData(
 				pParentHost,
@@ -319,9 +324,7 @@ bool CStarHashService::RemoveFromStarHashTree(
 
 	const cig::phmap_adapter::node_hash_map<EntityId, SStreamingGroupHostData, cig::hash<EntityId>, cig::equal_to<EntityId>, eastl::allocator>::iterator itHost =
 		m_StreamingGroupsPerHost.find(nHostEntityId);
-	CRY_ASSERT_MESSAGE(
-		itHost != m_StreamingGroupsPerHost.end(),
-		"itHost != m_StreamingGroupsPerHost.end()");
+	CRY_ASSERT(itHost != m_StreamingGroupsPerHost.end());
 
 	SStreamingGroupHostData& rHostData = itHost->second;
 	const bool bWasStreamedIn = rHostData.pRadixTree->RemoveFromStreamedInState(
@@ -339,7 +342,7 @@ bool CStarHashService::RemoveFromStarHashTree(
 		pReplicatedEntity,
 		rStarHash,
 		nullptr);
-	CRY_ASSERT_MESSAGE(bRemoved, "bRemoved");
+	CRY_ASSERT(bRemoved);
 
 	const Sphere_tpl<double> newObjectSphere = rHostData.pRadixTree->GetObjectSphere();
 	if (newObjectSphere.center.x != oldObjectSphere.center.x
@@ -366,9 +369,17 @@ bool CStarHashService::RemoveFromStarHashTree(
 			}
 		}
 
+		const cig::phmap_adapter::node_hash_map<EntityId, SStreamingGroupHostData, cig::hash<EntityId>, cig::equal_to<EntityId>, eastl::allocator>::iterator it = itHost;
 		CRY_ASSERT_MESSAGE(
-			rHostData.nRefCount_ChildStreamingGroupHostData == 0,
-			"rHostData.nRefCount_ChildStreamingGroupHostData == 0");
+			it->second.nRefCount_ChildStreamingGroupHostData == 0,
+			"A parent still has a pointer to a group data that is being deleted. refCount=%u, entityId=%llu, entityName=%s, entityClass=%s, hostId=%lluhostName=%s, hostClass=%s",
+			it->second.nRefCount_ChildStreamingGroupHostData,
+			static_cast<uint64_t>(pReplicatedEntity->GetEntityId()),
+			pReplicatedEntity->GetName(),
+			pReplicatedEntity->GetEntityClassName(),
+			static_cast<uint64_t>(it->second.pHostReplicatedEntity_DebugOnly->GetEntityId()),
+			it->second.pHostReplicatedEntity_DebugOnly->GetName(),
+			it->second.pHostReplicatedEntity_DebugOnly->GetEntityClassName());
 
 		if (CNetCVars::Get().net_debug_star_hash != 0)
 		{
@@ -393,6 +404,7 @@ void CStarHashService::UpdateClientBindCulling(
 	const CCigBitSet<1024>& unprocessedConnectionBitset)
 {
 	CIG_PROFILE_SCOPE("CStarHashService::UpdateClientBindCulling");
+	CIG_PROFILE_TAG("Total Queries:", static_cast<int>(arrQueryBubbles.size()));
 
 	CRY_ASSERT(pReplicationModel != nullptr);
 
@@ -431,7 +443,7 @@ void CStarHashService::UpdateClientBindCulling(
 				});
 		}
 
-		eastl::vector<JobManager::SJobState> jobStates;
+		std::vector<std::unique_ptr<SBackgroundWorkState>, TempAllocator<std::unique_ptr<SBackgroundWorkState>>> arrWaitStates;
 		const size_t nTotalBubbles = arrQueryBubbles.size();
 		size_t nBatchStart = 0;
 
@@ -454,14 +466,24 @@ void CStarHashService::UpdateClientBindCulling(
 				const eastl::span<SStarHashServiceQueryBubble> batchSpan =
 					arrQueryBubbles.subspan(nBatchStart, nBatchEnd - nBatchStart);
 
-				jobStates.emplace_back();
-				JobManager::SJobState& rJobState = jobStates.back();
+				arrWaitStates.emplace_back(std::make_unique<SBackgroundWorkState>());
 
-				gEnv->pJobManager->AddBackgroundJob(
+				SBackgroundJob findInRangeStreamingGroups;
+				findInRangeStreamingGroups.pWaitState = arrWaitStates.back().get();
+				findInRangeStreamingGroups.eSubSystem = PROFILE_NETWORK;
+				findInRangeStreamingGroups.sJobName = "Find in range Streaming Groups";
+				findInRangeStreamingGroups.ePriority = static_cast<JobManager::EPriority>(0);
+				findInRangeStreamingGroups.bRunAsBackgroundJob =
+					gEnv->bIsService || (CNetCVars::Get().net_star_hash_query_run_on_multiple_cores != 0);
+				static SBackgroundJobRefillQueue* s_refillQueue = nullptr;
+				if (s_refillQueue == nullptr)
+				{
+					gEnv->pJobManager->RegisterRefillQueue(&s_refillQueue);
+				}
+				findInRangeStreamingGroups.pFunctor.pRefillQueue = s_refillQueue;
+				findInRangeStreamingGroups.pFunctor.pFunctor =
 					[this, bLocalConnectionIdReadyForStreaming, pRootHostData, batchSpan, &arrBubbleConnectionIds]() -> void
 					{
-						CIG_PROFILE_SCOPE("StarHash Query Batch");
-
 						SBubbleCullingInfo_AVX bubbleCullingInfoAVX;
 						double arrCenterX[4]{ 0.0, 0.0, 0.0, 0.0 };
 						double arrCenterY[4]{ 0.0, 0.0, 0.0, 0.0 };
@@ -527,17 +549,20 @@ void CStarHashService::UpdateClientBindCulling(
 
 						pAllocatorEntry->bumpAllocator.Reset();
 						CryInterlockedPushEntrySList(&m_DynamicObjectAllocatorPool, &pAllocatorEntry->next);
-					},
-					&rJobState,
-					JobManager::eHighPriority);
+					};
+
+				gEnv->pJobManager->SubmitBackgroundWork(&findInRangeStreamingGroups);
 			}
 
 			nBatchStart = nBatchEnd;
 		}
 
-		for (JobManager::SJobState& rJobState : jobStates)
+		for (const std::unique_ptr<SBackgroundWorkState>& pWaitState : arrWaitStates)
 		{
-			gEnv->pJobManager->WaitForBackgroundJob(rJobState);
+			if (pWaitState->m_pWorkItem != nullptr)
+			{
+				gEnv->pJobManager->WaitForBackgroundJob(pWaitState->m_pWorkItem, pWaitState->m_nSalt, __FUNCSIG__);
+			}
 		}
 	}
 

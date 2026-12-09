@@ -619,16 +619,6 @@ bool CTerritoryManagerLegacy::ShouldAssignAuthority(std::shared_ptr<IReplication
 			pNewAuthorityView->GetRemoteNetworkNodeId(),
 			pAssignedServerView->GetRemoteNetworkNodeId());
 	}
-	else
-	{
-		cigTrace(
-			static_cast<ESeverity>(6),
-			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-			"Entity Authority Temporal Assignment",
-			"Assigning authority of entity $$ to view $$ until an unassigned territory view reclaims it",
-			pReplicatedEntity->GetEntityId(),
-			pNewAuthorityView->GetRemoteNetworkNodeId());
-	}
 
 	return true;
 }
@@ -1040,7 +1030,7 @@ void CTerritoryManagerLegacy::SetupTerritoriesByConfigurationFileStart()
 					{
 						guidList.AddContent("$$", 1, guid.ToString().c_str());
 					}
-					guidList.AddContent(" Remaining: ", 0);
+					guidList.AddContent(". Remaining SuperGUID: ", 0);
 					for (const CryGUID& guid : response.remainingSuperGUID)
 					{
 						guidList.AddContent("$$", 1, guid.ToString().c_str());

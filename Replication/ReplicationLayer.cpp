@@ -26,46 +26,68 @@ namespace
 
 	bool IsValidStowBuryRequest(EntityId entityId, bool isStow, const SInventoryId& inventoryId)
 	{
-		if (entityId == INVALID_ENTITYID)
+		if (gEnv->pEntitySystem == nullptr)
 		{
-			CRY_ASSERT_MESSAGE(false, "IsValidStowBuryRequest called with invalid entityId");
-			return false;
+			return true;
 		}
 
+		const ETraceTag actionTag = isStow ? static_cast<ETraceTag>(166) : static_cast<ETraceTag>(34);
 		IEntity* pEntity = gEnv->pEntitySystem->GetEntity(entityId);
 		if (pEntity == nullptr)
 		{
+			const CryStackStringT<char, 512> invIdStr = isStow ? inventoryId.ToString() : CryStackStringT<char, 512>("INVALID");
 			CIG_TRACE_LOG(
-				eSeverity_Warning,
-				{ ETraceTag::Team_Network, ETraceTag::Network, ETraceTag::Replication },
-				"StowBuryInvalidEntity",
-				"Ignoring $$ request for missing entityId $$ (inventoryId $$)",
-				isStow ? "stow" : "bury",
+				static_cast<ESeverity>(5),
+				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), actionTag },
+				"Stow/Bury Streamed Out Entity",
+				"Requested [$$] for Aggregate Entity: [$$]. Inventory id if Stow [$$]",
+				isStow ? "Stow" : "Bury",
 				entityId,
-				inventoryId);
-			return false;
+				invIdStr.c_str());
+			return true;
 		}
 
-		if (pEntity->IsGarbage() || pEntity->IsMarkedForDelete())
+		const bool isUnstreamable = pEntity->CheckFlags(ENTITY_FLAG_NOT_STREAMABLE);
+		const bool isOcSpawned = pEntity->CheckFlags(ENTITY_FLAG_OBJECT_CONTAINER_SPAWNED);
+		const bool isReplicationRoot = pEntity->CheckFlags(ENTITY_FLAG_REPLICATION_ROOT);
+		if (gEnv->bEditor || (!isUnstreamable && !isOcSpawned && isReplicationRoot))
 		{
+			const CryStackStringT<char, 512> invIdStr = isStow ? inventoryId.ToString() : CryStackStringT<char, 512>("INVALID");
 			CIG_TRACE_LOG(
-				eSeverity_Warning,
-				{ ETraceTag::Team_Network, ETraceTag::Network, ETraceTag::Replication },
-				"StowBuryDeletedEntity",
-				"Ignoring $$ request for entity $$ ($$) already marked for deletion",
-				isStow ? "stow" : "bury",
+				static_cast<ESeverity>(5),
+				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), actionTag },
+				isStow ? "Entity Stow Request (ReplicationLayer)" : "Entity Bury Request (ReplicationLayer)",
+				"Requested [$$] for Aggregate Entity: [$$] Name: [$$] with Flags: [$$]. Inventory id if Stow [$$]",
+				isStow ? "Stow" : "Bury",
 				entityId,
-				pEntity->GetName());
-			return false;
+				pEntity->GetName(),
+				static_cast<uint32_t>(pEntity->GetFlags()),
+				invIdStr.c_str());
+			return true;
 		}
 
-		return true;
+		const IEntityPtr pParentEntity = pEntity->GetParent();
+		const ETraceTag teamTag = static_cast<ETraceTag>(static_cast<uint8_t>(gEnv->pSystem->GetDevTeamForCurrentProfiler()) + 205);
+		CIG_TRACE_LOG(
+			static_cast<ESeverity>(2),
+			{ teamTag, static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), actionTag },
+			isStow ? "Invalid Entity Stow Request (ReplicationLayer)" : "Invalid Entity Bury Request (ReplicationLayer)",
+			"The entity is either an unstreamable, object-container-spawned or not a replication-root. entityId:[$$] name:[$$] className:[$$] flags:[$$] unstreamable:[$$] object-container-spawned:[$$] replication-root:[$$] parentId:[$$] parentName:[$$]",
+			pEntity->GetId(),
+			pEntity->GetName(),
+			pEntity->GetClass()->GetName(),
+			static_cast<uint32_t>(pEntity->GetFlags()),
+			isUnstreamable,
+			isOcSpawned,
+			isReplicationRoot,
+			pParentEntity ? pParentEntity->GetId() : INVALID_ENTITYID,
+			pParentEntity ? pParentEntity->GetName() : "UNKNOWN");
+		return false;
 	}
 }
 
 CReplicationLayer::CReplicationLayer(IGameContext* pGameContext, unsigned int flags)
 {
-	CIG_PROFILE_SECTION(PROFILE_NETWORK, "Create CReplicationModel");
 	void* pStorage = _aligned_malloc(sizeof(CReplicationModel), 64);
 	m_pReplicationModel.reset(new (pStorage) CReplicationModel(pGameContext, flags));
 }
@@ -235,6 +257,15 @@ void CReplicationLayer::TokenRelease(EReplicatedEntityHandle handle, uint16_t to
 
 void CReplicationLayer::SendRemoteMethodCall(EReplicatedEntityHandle handle, SRemoteMethodCall&& remoteCall)
 {
+	if (handle == EReplicatedEntityHandle::Invalid)
+	{
+		CIG_TRACE_LOG(
+			eSeverity_Warning,
+			{ ETraceTag::Team_Network, ETraceTag::Network, ETraceTag::Replication },
+			"Invalid Remote Method",
+			"Rejected invalid remote method send");
+		return;
+	}
 	CReplicationModel* pModel = m_pReplicationModel.get();
 	SRemoteMethodCall movedRemoteCall(std::move(remoteCall));
 	pModel->m_functorQueue.Enqueue([pModel, handle, remoteCall = std::move(movedRemoteCall)]() mutable
@@ -253,6 +284,15 @@ void CReplicationLayer::SendRemoteMethodCallResponse(
 	SNetworkNodeId toNodeId,
 	SRemoteMethodCall&& remoteCall)
 {
+	if (handle == EReplicatedEntityHandle::Invalid)
+	{
+		CIG_TRACE_LOG(
+			eSeverity_Warning,
+			{ ETraceTag::Team_Network, ETraceTag::Network, ETraceTag::Replication },
+			"Invalid Remote Method (Response)",
+			"Rejected invalid remote method response send");
+		return;
+	}
 	CReplicationModel* pModel = m_pReplicationModel.get();
 	SRemoteMethodCall movedRemoteCall(std::move(remoteCall));
 	pModel->m_functorQueue.Enqueue([pModel, handle, toNodeId, remoteCall = std::move(movedRemoteCall)]() mutable

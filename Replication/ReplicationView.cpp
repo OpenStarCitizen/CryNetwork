@@ -174,7 +174,7 @@ const SDebugServerInfo& CReplicationView::GetDebugServerInfo() const
 
 const char* CReplicationView::GetProcessName() const
 {
-	return "";
+	return "NON_NETWORKED_VIEW";
 }
 
 CigResult<EContextEstablisherTickResult, SDisconnectionInfo> CReplicationView::TickEstablisher()
@@ -315,19 +315,20 @@ void CReplicationView::OnExternalEntityRemoval(const eastl::span<CigPODWeakPtr<c
 
 void CReplicationView::NetDumpView(unsigned int flags, const eastl::span<EntityId>& filterEntityIds) const
 {
-	CryLogAlways("==========================================================================");
-	CryLogAlways("[NetDumpObjectView] Start");
-
 	std::set<EntityId> entityIds;
-	if (!filterEntityIds.empty())
+	for (const EntityId& id : filterEntityIds)
 	{
-		for (const EntityId& id : filterEntityIds)
-		{
-			entityIds.insert(id);
-		}
+		entityIds.insert(id);
+	}
+
+	CryLogAlways("==========================================================================");
+	if (!entityIds.empty())
+	{
+		CryLogAlways("[NetDumpObjectView] Start (filtered)");
 	}
 	else
 	{
+		CryLogAlways("[NetDumpObjectView] Start");
 		for (TRepEntViewPtrList::const_iterator it = m_repEntViewPtrList.begin(); it != m_repEntViewPtrList.end(); ++it)
 		{
 			if (it->second.IsValid())
@@ -439,6 +440,8 @@ void CReplicationView::NetDumpReplicatedEntityClassTotals() const
 			++classCounts[className];
 		}
 	}
+
+	CryLogAlways("Found %u objects in %zu classes", totalEntities, classCounts.size());
 
 	std::vector<std::pair<const char*, unsigned int>, TempAllocator<std::pair<const char*, unsigned int>>> sortedCounts;
 	sortedCounts.reserve(classCounts.size());
@@ -610,37 +613,50 @@ CigPODWeakPtr<CReplicatedEntityView> CReplicationView::CreateEntityView(CigPODWe
 	if (!insertResult.second)
 	{
 		CigPODWeakPtr<CReplicatedEntityView> pExistingView = insertResult.first->second;
-		const SReplicatedEntityLookupId existingLookupId = (pExistingView.IsValid() && pExistingView->GetReplicatedEntity().IsValid())
-			? pExistingView->GetReplicatedEntity()->GetLookupId()
-			: SReplicatedEntityLookupId::INVALID_LOOKUPID;
-		const SReplicatedEntityLookupId newLookupId = pRepEnt.IsValid()
-			? pRepEnt->GetLookupId()
-			: SReplicatedEntityLookupId::INVALID_LOOKUPID;
+		const CReplicatedEntityView* pNewPtr = pNewView.IsValid() ? pNewView.Get() : nullptr;
+		const CReplicatedEntityView* pExistingPtr = pExistingView.IsValid() ? pExistingView.Get() : nullptr;
+		CryStackStringT<char, 512> debugData;
+		debugData.Format(
+			"pRepEntView=0x%llx points to %p collidingWeakPtr=0x%llx points to %p",
+			static_cast<unsigned long long>(pNewView.GetRawValue()),
+			pNewPtr,
+			static_cast<unsigned long long>(pExistingView.GetRawValue()),
+			pExistingPtr);
 
-		CryStackStringT<char, 512> nodeIdStr;
-		GetRemoteNetworkNodeId().guid.ToString(nodeIdStr);
+		const CigPODWeakPtr<const CReplicatedEntity> pExistingRepEnt = pExistingPtr != nullptr
+			? pExistingPtr->GetReplicatedEntity()
+			: CigPODWeakPtr<const CReplicatedEntity>();
+		const SReplicatedEntityLookupId existingLookupId = pExistingRepEnt.IsValid()
+			? pExistingRepEnt->GetLookupId()
+			: SReplicatedEntityLookupId::INVALID_LOOKUPID;
+		const SReplicatedEntityLookupId newLookupId = pNewPtr != nullptr && pNewPtr->GetReplicatedEntity().IsValid()
+			? pNewPtr->GetReplicatedEntity()->GetLookupId()
+			: SReplicatedEntityLookupId::INVALID_LOOKUPID;
+		const EntityId newEntityId = pNewPtr != nullptr ? pNewPtr->GetEntityId() : INVALID_ENTITYID;
+		const EntityId existingEntityId = pExistingPtr != nullptr ? pExistingPtr->GetEntityId() : INVALID_ENTITYID;
 
 		cigTrace(
-			static_cast<ESeverity>(3),
+			static_cast<ESeverity>(2),
 			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(52) },
-			"Duplicate Entity View Create",
-			"ViewName=\"$$\" connection={$$, $$} node_id=$$ playerGEID=$$ existingEntityId=$$, existingLookupId={$$, $$}, existingClassName=\"$$\", existingClassCrc=$$ newEntityId=$$, newLookupId={$$, $$}, newClassName=\"$$\", newClassCrc=$$",
+			"Create Replicated Entity View Lookup Conflict",
+			"Another replicated entity view has the same lookup id ViewName=\"$$\" connection={$$, $$} node_id=$$ playerGEID=$$ entityId=$$, lookupId={$$, $$}, className=\"$$\", classCrc=$$entityId=$$, lookupId={$$, $$}, className=\"$$\", classCrc=$$",
 			cigTraceFld_text<cigTraceFldDef_Name>(m_name.c_str()),
 			cigTraceFld_ulong<cigTraceFldDef_UInt>(m_connectionId.GetIndex()),
 			cigTraceFld_ulong<cigTraceFldDef_UInt>(m_connectionId.GetSalt()),
 			cigTraceFld_cryGuid<cigTraceFldDef_NetworkNodeId>(GetRemoteNetworkNodeId().guid),
 			cigTraceFld_entityId<cigTraceFldDef_PlayerId>(GetClientPlayerEntityId()),
-			cigTraceFld_entityId<cigTraceFldDef_EntityId>(pExistingView->GetReplicatedEntity()->GetEntityId()),
-			cigTraceFld_ulong<cigTraceFldDef_UInt>(existingLookupId.GetIndex()),
-			cigTraceFld_ulong<cigTraceFldDef_UInt>(existingLookupId.GetSalt()),
-			cigTraceFld_text<cigTraceFldDef_Text>(pExistingView->GetReplicatedEntity().IsValid() ? pExistingView->GetReplicatedEntity()->GetClass()->GetName() : "<No Replicated Entity>"),
-			cigTraceFld_ulong<cigTraceFldDef_UInt>(pExistingView->GetReplicatedEntity().IsValid() ? pExistingView->GetReplicatedEntity()->GetEntityClassCRC() : 0),
-			cigTraceFld_entityId<cigTraceFldDef_EntityId>(pRepEnt->GetEntityId()),
+			cigTraceFld_entityId<cigTraceFldDef_EntityId>(newEntityId),
 			cigTraceFld_ulong<cigTraceFldDef_UInt>(newLookupId.GetIndex()),
 			cigTraceFld_ulong<cigTraceFldDef_UInt>(newLookupId.GetSalt()),
-			cigTraceFld_text<cigTraceFldDef_Text>(pRepEnt.IsValid() ? pRepEnt->GetClass()->GetName() : "<No Replicated Entity>"),
-			cigTraceFld_ulong<cigTraceFldDef_UInt>(pRepEnt.IsValid() ? pRepEnt->GetEntityClassCRC() : 0));
+			cigTraceFld_text<cigTraceFldDef_Text>(pNewPtr != nullptr && pNewPtr->GetReplicatedEntity().IsValid() ? pNewPtr->GetReplicatedEntity()->GetClass()->GetName() : "<No Replicated Entity>"),
+			cigTraceFld_ulong<cigTraceFldDef_UInt>(pNewPtr != nullptr && pNewPtr->GetReplicatedEntity().IsValid() ? pNewPtr->GetReplicatedEntity()->GetEntityClassCRC() : 0),
+			cigTraceFld_entityId<cigTraceFldDef_EntityId>(existingEntityId),
+			cigTraceFld_ulong<cigTraceFldDef_UInt>(existingLookupId.GetIndex()),
+			cigTraceFld_ulong<cigTraceFldDef_UInt>(existingLookupId.GetSalt()),
+			cigTraceFld_text<cigTraceFldDef_Text>(pExistingRepEnt.IsValid() ? pExistingRepEnt->GetClass()->GetName() : "<No Replicated Entity>"),
+			cigTraceFld_ulong<cigTraceFldDef_UInt>(pExistingRepEnt.IsValid() ? pExistingRepEnt->GetEntityClassCRC() : 0));
 
+		debugData.clear();
 		delete pNewView.Get();
 
 		if (pushedTrace)
@@ -697,9 +713,71 @@ void CReplicationView::DestroyEntityView(CigPODWeakPtr<CReplicatedEntityView> pR
 
 	CigPODWeakPtr<const CReplicatedEntity> pRepEnt = pRepEntView->GetReplicatedEntity();
 	TRepEntViewPtrList::iterator it = m_repEntViewPtrList.find(pRepEnt->GetEntityId());
-	if (it != m_repEntViewPtrList.end() && it->second == pRepEntView)
+	if (it != m_repEntViewPtrList.end())
 	{
-		m_repEntViewPtrList.erase(it);
+		if (it->second == pRepEntView)
+		{
+			m_repEntViewPtrList.erase(it);
+		}
+		else
+		{
+			const CReplicatedEntityView* pCollidingPtr = it->second.IsValid() ? it->second.Get() : nullptr;
+			const CigPODWeakPtr<const CReplicatedEntity> pCollidingRepEnt =
+				(pCollidingPtr != nullptr) ? pCollidingPtr->GetReplicatedEntity() : CigPODWeakPtr<const CReplicatedEntity>();
+
+			CryStackStringT<char, 512> debugData;
+			debugData.Format(
+				"pRepEntView=0x%llx points to %p collidingWeakPtr=0x%llx points to %p",
+				pRepEntView,
+				pRepEntView.IsValid() ? pRepEntView.Get() : nullptr,
+				it->second,
+				pCollidingPtr);
+
+			const SReplicatedEntityLookupId newLookupId = pRepEnt.IsValid()
+				? pRepEnt->GetLookupId()
+				: SReplicatedEntityLookupId::INVALID_LOOKUPID;
+			const SReplicatedEntityLookupId collidingLookupId = pCollidingRepEnt.IsValid()
+				? pCollidingRepEnt->GetLookupId()
+				: SReplicatedEntityLookupId::INVALID_LOOKUPID;
+
+			const STraceId conflictTraceId = (m_pEstablisher != nullptr) ? m_pEstablisher->GetCurrentTraceId() : STraceScope::GetTraceId();
+			bool pushedConflictTrace = false;
+			for (size_t i = 0; i < sizeof(conflictTraceId.uTraceId); ++i)
+			{
+				if (conflictTraceId.uTraceId[i] != 0)
+				{
+					STraceScope::Push(conflictTraceId);
+					pushedConflictTrace = true;
+					break;
+				}
+			}
+
+			cigTrace(
+				static_cast<ESeverity>(2),
+				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(52) },
+				"Destroy Replicated Entity View Lookup Conflict",
+				"Another replicated entity view has the same lookup id ViewName=\"$$\" connection={$$, $$} node_id=$$ playerGEID=$$ entityId=$$, lookupId={$$, $$}, className=\"$$\", classCrc=$$entityId=$$, lookupId={$$, $$}, className=\"$$\", classCrc=$$",
+				cigTraceFld_text<cigTraceFldDef_Name>(m_name.c_str()),
+				cigTraceFld_ulong<cigTraceFldDef_UInt>(m_connectionId.GetIndex()),
+				cigTraceFld_ulong<cigTraceFldDef_UInt>(m_connectionId.GetSalt()),
+				cigTraceFld_cryGuid<cigTraceFldDef_NetworkNodeId>(GetRemoteNetworkNodeId().guid),
+				cigTraceFld_entityId<cigTraceFldDef_PlayerId>(GetClientPlayerEntityId()),
+				cigTraceFld_entityId<cigTraceFldDef_EntityId>(pRepEntView->GetEntityId()),
+				cigTraceFld_ulong<cigTraceFldDef_UInt>(newLookupId.GetIndex()),
+				cigTraceFld_ulong<cigTraceFldDef_UInt>(newLookupId.GetSalt()),
+				cigTraceFld_text<cigTraceFldDef_Text>(pRepEnt.IsValid() ? pRepEnt->GetClass()->GetName() : "<No Replicated Entity>"),
+				cigTraceFld_ulong<cigTraceFldDef_UInt>(pRepEnt.IsValid() ? pRepEnt->GetEntityClassCRC() : 0),
+				cigTraceFld_entityId<cigTraceFldDef_EntityId>(pCollidingPtr != nullptr ? pCollidingPtr->GetEntityId() : INVALID_ENTITYID),
+				cigTraceFld_ulong<cigTraceFldDef_UInt>(collidingLookupId.GetIndex()),
+				cigTraceFld_ulong<cigTraceFldDef_UInt>(collidingLookupId.GetSalt()),
+				cigTraceFld_text<cigTraceFldDef_Text>(pCollidingRepEnt.IsValid() ? pCollidingRepEnt->GetClass()->GetName() : "<No Replicated Entity>"),
+				cigTraceFld_ulong<cigTraceFldDef_UInt>(pCollidingRepEnt.IsValid() ? pCollidingRepEnt->GetEntityClassCRC() : 0));
+
+			if (pushedConflictTrace)
+			{
+				STraceScope::Pop();
+			}
+		}
 	}
 
 	if (CNetCVars::Get().net_debug_network_spawn_batch > 1)

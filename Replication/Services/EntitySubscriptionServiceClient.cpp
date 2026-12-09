@@ -26,10 +26,10 @@ CEntitySubscriptionServiceClient::CEntitySubscriptionServiceClient(CReplicationM
 {
 	IMetrics* pMetrics = gEnv->pCIGServices->GetMetrics();
 	std::map<std::string, std::string> bindLabels{ { "type", "Bind" } };
-	m_pEssBind = pMetrics->CreateGauge(Metrics::Domain::ess, static_cast<Metrics::Metric>(0), bindLabels, nullptr);
+	m_pEssBind = pMetrics->CreateGauge(Metrics::Domain::ess, static_cast<Metrics::Metric>(0), bindLabels, "Total number of bind maintained by the RL due to ESS");
 
 	std::map<std::string, std::string> failureLabels{ { "type", "BindFailure" } };
-	m_pEssBindFailure = pMetrics->CreateCounter(Metrics::Domain::ess, static_cast<Metrics::Metric>(0), failureLabels, nullptr);
+	m_pEssBindFailure = pMetrics->CreateCounter(Metrics::Domain::ess, static_cast<Metrics::Metric>(0), failureLabels, "Total number of bind that failed due to entity not existing on the RL");
 }
 
 CEntitySubscriptionServiceClient::~CEntitySubscriptionServiceClient()

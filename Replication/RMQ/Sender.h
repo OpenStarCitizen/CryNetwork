@@ -8,7 +8,7 @@
 #include "CommonDefs.h"
 #include "TrafficShaper.h"
 #include "Gateway/Packet.h"
-#include "Gateway/SequenceNumber.h"
+#include <Network/SequenceNumber.h>
 #include "Multithreading/CigCriticalSection.h"
 #include "Platform/CryTimeValue.h"
 #include "StartupConfig/CigStartupConfig.h"

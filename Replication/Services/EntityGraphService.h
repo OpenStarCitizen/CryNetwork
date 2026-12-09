@@ -34,7 +34,7 @@
 #include <sc/internal/services/entitygraph/v1/entitygraph.grpc.pb.h>
 #include <sc/internal/services/entitygraph/v1/entitygraph.pb.h>
 
-#include "Gateway/SequenceNumber.h"
+#include <Network/SequenceNumber.h>
 #include "Utils/FunctorQueue.h"
 #include "Utils/NetTimer.h"
 #include "Replication/ReplicationDefs.h"

@@ -174,9 +174,9 @@ void CTerritoryManager::OnReplicationRootAdded(CigPODWeakPtr<const CReplicatedEn
 					static_cast<ESeverity>(7),
 					{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
 					"Resolved Streaming Group",
-					"Resolved streaming group $$ and assigned to territory $$",
-					pRepEnt->GetEntityId(),
-					static_cast<unsigned long>(territoryIndex));
+					"Unresolved streaming group has been added as a territory root - entityId=$$ territoryIndex=$$",
+					cigTraceFld_entityId<cigTraceFldDef_EntityId>(pRepEnt->GetEntityId()),
+					cigTraceFld_ulong<cigTraceFldDef_UInt>("territoryIndex", static_cast<unsigned long>(territoryIndex)));
 			}
 		}
 	}
@@ -216,8 +216,8 @@ void CTerritoryManager::ResetUnusedGoverningViews()
 					static_cast<ESeverity>(5),
 					{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
 					"Territory Governing View Reset",
-					"Reset governing view for unused territory index=$$ name=\"$$\"",
-					static_cast<unsigned long>(territory.m_territoryIndex),
+					"Territory #$$ name=\"$$\" has no bound replicated entities and the governing view has been reset",
+					cigTraceFld_ulong<cigTraceFldDef_UInt>("territoryIndex", static_cast<unsigned long>(territory.m_territoryIndex)),
 					cigTraceFld_text<cigTraceFldDef_Text>("territoryName", territory.m_name.c_str()));
 			}
 		}
@@ -233,7 +233,7 @@ std::weak_ptr<IReplicationView> CTerritoryManager::GetGoverningViewOfTerritory(u
 
 	if (territoryIndex >= m_territories.size())
 	{
-		CRY_ASSERT_MESSAGE(false, "Attempt made to retrieve governing view of out of bounds territory index %u (max=%zu)", static_cast<unsigned int>(territoryIndex), m_territories.size());
+		CRY_ASSERT_MESSAGE(false, "Territory index %u falls outside the allowed range [0, %llu)", static_cast<unsigned int>(territoryIndex), static_cast<unsigned long long>(m_territories.size()));
 		return std::weak_ptr<IReplicationView>();
 	}
 
@@ -248,7 +248,7 @@ CTerritoryManager::SViewAssignmentResult CTerritoryManager::TrySetAndGetGovernin
 {
 	if (territoryIndex >= m_territories.size())
 	{
-		CRY_ASSERT_MESSAGE(false, "Attempt made to set governing view of out of bounds territory index %u (max=%zu)", static_cast<unsigned int>(territoryIndex), m_territories.size());
+		CRY_ASSERT_MESSAGE(false, "Territory index %u falls outside the allowed range [0, %llu)", static_cast<unsigned int>(territoryIndex), static_cast<unsigned long long>(m_territories.size()));
 		return SViewAssignmentResult{ std::weak_ptr<IReplicationView>(), false };
 	}
 
@@ -276,12 +276,13 @@ CTerritoryManager::SViewAssignmentResult CTerritoryManager::TrySetAndGetGovernin
 		static_cast<ESeverity>(5),
 		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
 		"Territory Assigned Governing View",
-		"Assigned governing view to territory index=$$ name=\"$$\" connectionId={$$, $$} nodeId=$$",
-		static_cast<unsigned long>(territory.m_territoryIndex),
+		"Territory #$$ name=\"$$\" has been assigned a governing view connection={$$, $$} processName=$$ remoteNetworkNodeId=$$",
+		cigTraceFld_ulong<cigTraceFldDef_UInt>("territoryIndex", static_cast<unsigned long>(territory.m_territoryIndex)),
 		cigTraceFld_text<cigTraceFldDef_Text>("territoryName", territory.m_name.c_str()),
-		connectionId.GetIndex(),
-		connectionId.GetSalt(),
-		pGoverningView->GetRemoteNetworkNodeId());
+		cigTraceFld_ulong<cigTraceFldDef_UInt>("connectionId", connectionId.GetIndex()),
+		cigTraceFld_ulong<cigTraceFldDef_UInt>("connectionSalt", connectionId.GetSalt()),
+		cigTraceFld_text<cigTraceFldDef_Text>("processName", pGoverningView->GetProcessName()),
+		cigTraceFld_text<cigTraceFldDef_Text>("remoteNetworkNodeId", pGoverningView->GetRemoteNetworkNodeId().ToString().c_str()));
 
 	return SViewAssignmentResult{ pGoverningViewWeak, true };
 }
@@ -290,7 +291,7 @@ CTerritoryManager::SViewAssignmentResult CTerritoryManager::TrySetAndGetGovernin
 {
 	if (territoryIndex >= m_territories.size())
 	{
-		CRY_ASSERT_MESSAGE(false, "Attempt made to set governing view of out of bounds territory index %u (max=%zu)", static_cast<unsigned int>(territoryIndex), m_territories.size());
+		CRY_ASSERT_MESSAGE(false, "Territory index %u falls outside the allowed range [0, %llu)", static_cast<unsigned int>(territoryIndex), static_cast<unsigned long long>(m_territories.size()));
 		return SViewAssignmentResult{ std::weak_ptr<IReplicationView>(), false };
 	}
 
@@ -309,8 +310,8 @@ CTerritoryManager::SViewAssignmentResult CTerritoryManager::TrySetAndGetGovernin
 			static_cast<ESeverity>(4),
 			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
 			"Territory Governing View Assignment Failed",
-			"Attempt made to assign territory index=$$ name=\"$$\" a null governing view, assignment has been rejected",
-			static_cast<unsigned long>(territoryIndex),
+			"Attempt made to assign territory #$$ name=\"$$\" but no there is no available governing view, assignment has been rejected",
+			cigTraceFld_ulong<cigTraceFldDef_UInt>("territoryIndex", static_cast<unsigned long>(territoryIndex)),
 			cigTraceFld_text<cigTraceFldDef_Text>("territoryName", territory.m_name.c_str()));
 		return SViewAssignmentResult{ territory.m_pGoverningView, false };
 	}
@@ -322,12 +323,13 @@ CTerritoryManager::SViewAssignmentResult CTerritoryManager::TrySetAndGetGovernin
 		static_cast<ESeverity>(5),
 		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
 		"Territory Assigned Governing View",
-		"Assigned governing view to territory index=$$ name=\"$$\" connectionId={$$, $$} nodeId=$$",
-		static_cast<unsigned long>(territory.m_territoryIndex),
+		"Territory #$$ name=\"$$\" has been assigned a governing view connection={$$, $$} processName=$$ remoteNetworkNodeId=$$",
+		cigTraceFld_ulong<cigTraceFldDef_UInt>("territoryIndex", static_cast<unsigned long>(territory.m_territoryIndex)),
 		cigTraceFld_text<cigTraceFldDef_Text>("territoryName", territory.m_name.c_str()),
-		connectionId.GetIndex(),
-		connectionId.GetSalt(),
-		pGoverningView->GetRemoteNetworkNodeId());
+		cigTraceFld_ulong<cigTraceFldDef_UInt>("connectionId", connectionId.GetIndex()),
+		cigTraceFld_ulong<cigTraceFldDef_UInt>("connectionSalt", connectionId.GetSalt()),
+		cigTraceFld_text<cigTraceFldDef_Text>("processName", pGoverningView->GetProcessName()),
+		cigTraceFld_text<cigTraceFldDef_Text>("remoteNetworkNodeId", pGoverningView->GetRemoteNetworkNodeId().ToString().c_str()));
 
 	return SViewAssignmentResult{ pGoverningViewWeak, true };
 }
@@ -346,17 +348,13 @@ void CTerritoryManager::OnReplicationViewDisconnected(std::weak_ptr<IReplication
 		std::shared_ptr<IReplicationView> pCurrentView = territory.m_pGoverningView.lock();
 		if (pCurrentView == pDisconnectedView)
 		{
-			const SConnectionId& connectionId = pDisconnectedView->GetConnectionId();
 			cigTrace(
 				static_cast<ESeverity>(5),
 				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
 				"Territory Governing View Disconnected",
-				"Governing view disconnected from territory index=$$ name=\"$$\" connectionId={$$, $$} nodeId=$$",
-				static_cast<unsigned long>(territory.m_territoryIndex),
-				cigTraceFld_text<cigTraceFldDef_Text>("territoryName", territory.m_name.c_str()),
-				connectionId.GetIndex(),
-				connectionId.GetSalt(),
-				pDisconnectedView->GetRemoteNetworkNodeId());
+				"Governing view of territory #$$ name=\"$$\" has disconnected",
+				cigTraceFld_ulong<cigTraceFldDef_UInt>("territoryIndex", static_cast<unsigned long>(territory.m_territoryIndex)),
+				cigTraceFld_text<cigTraceFldDef_Text>("territoryName", territory.m_name.c_str()));
 
 			territory.m_pGoverningView.reset();
 		}
@@ -436,8 +434,8 @@ void CTerritoryManager::SetupTerritoriesByEntityHierarchy(CigPODWeakPtr<const CR
 		cigTrace(
 			static_cast<ESeverity>(3),
 			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-			"Territory Hierarchy Setup Failed",
-			"Could not setup territories from entity hierarchy because root entity is invalid");
+			"Territories Setup Error No Root Entity",
+			"Failed to setup territories by entity hierarchy, no root entity provided");
 		return;
 	}
 
@@ -473,8 +471,8 @@ void CTerritoryManager::SetupTerritoriesByEntityHierarchy(CigPODWeakPtr<const CR
 		static_cast<ESeverity>(5),
 		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
 		"Territories Entity Hierarchy Setup Finished",
-		"Finished setting up $$ territories from entity hierarchy",
-		static_cast<unsigned long>(m_territories.size()));
+		"Finished setting up $$ territories based on entity hierarchy traversal",
+		cigTraceFld_ulong<cigTraceFldDef_Count>("numTerritories", static_cast<unsigned long>(m_territories.size())));
 
 	if (m_onTerritoriesSetupFinished)
 	{
@@ -506,7 +504,7 @@ void CTerritoryManager::SetupTerritoriesByConfigurationFileStart(CigPODWeakPtr<c
 			static_cast<ESeverity>(3),
 			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
 			"Territories Config Not Loaded",
-			"No territory config loaded");
+			"Configuration was not loaded. Check the log to see all the file issues");
 		m_processingConfigReload = false;
 		return;
 	}
@@ -515,7 +513,9 @@ void CTerritoryManager::SetupTerritoriesByConfigurationFileStart(CigPODWeakPtr<c
 		static_cast<ESeverity>(5),
 		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
 		"Territories Setup",
-		"Starting territories setup from config file");
+		"Setting up $$ streaming groups in $$ territories based on current configuration",
+		static_cast<unsigned long>(m_pendingStreamingGroups.size()),
+		static_cast<unsigned long>(m_pendingTerritories.size()));
 
 	ICIGServicesInternal* pInternalServices = gEnv->pCIGServices->GetInternal();
 	IUniverseHierarchyService* pUniverseHierarchy = pInternalServices->GetUniverseHierarchyService();
@@ -551,8 +551,7 @@ void CTerritoryManager::SetupTerritoriesByConfigurationFileStart(CigPODWeakPtr<c
 				static_cast<ESeverity>(3),
 				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
 				"Location IDs Not Supported",
-				"Streaming group $$ specified a LocationID but location IDs are not supported yet",
-				cigTraceFld_text<cigTraceFldDef_Text>("streamingGroupName", streamingGroup.m_name.c_str()));
+				"Resolving of Location IDs is not available. Use SuperGUIDs instead");
 		}
 		else
 		{
@@ -560,8 +559,7 @@ void CTerritoryManager::SetupTerritoriesByConfigurationFileStart(CigPODWeakPtr<c
 				static_cast<ESeverity>(3),
 				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
 				"Unresolvable Territory",
-				"Streaming group $$ has neither a valid SuperGUID nor a valid EntityId",
-				cigTraceFld_text<cigTraceFldDef_Text>("streamingGroupName", streamingGroup.m_name.c_str()));
+				"The config did not specify any resolvable identifier");
 		}
 	}
 
@@ -589,26 +587,37 @@ void CTerritoryManager::SetupTerritoriesByConfigurationFileStart(CigPODWeakPtr<c
 					&s_refillQueue,
 					[this, ctx]()
 					{
-						if (ctx->m_resolvedSuperGuids.size() != ctx->m_superGuidIndexes.size())
+						for (size_t superGuidIndex = 0; superGuidIndex < ctx->m_resolvedSuperGuids.size(); ++superGuidIndex)
 						{
-							cigTrace(
-								static_cast<ESeverity>(3),
-								{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-								"Partial SuperGUID Resolution",
-								"Resolved $$ SuperGUIDs out of $$ requested",
-								ctx->m_resolvedSuperGuids.size(),
-								ctx->m_superGuidIndexes.size());
-						}
-
-						const size_t count = ctx->m_resolvedSuperGuids.size() < ctx->m_superGuidIndexes.size()
-							? ctx->m_resolvedSuperGuids.size()
-							: ctx->m_superGuidIndexes.size();
-						for (size_t idx = 0; idx < count; ++idx)
-						{
-							const size_t groupIdx = ctx->m_superGuidIndexes[idx];
-							if (groupIdx < m_pendingStreamingGroups.size())
+							CRY_ASSERT(superGuidIndex < ctx->m_superGuidIndexes.size());
+							const size_t groupIdx = ctx->m_superGuidIndexes[superGuidIndex];
+							SStreamingGroupData& streamingGroup = m_pendingStreamingGroups[groupIdx];
+							const IUniverseHierarchyService::SResolveSuperGUIDsResponse& resolved = ctx->m_resolvedSuperGuids[superGuidIndex];
+							if (resolved.remainingSuperGUID.empty())
 							{
-								m_pendingStreamingGroups[groupIdx].m_entityId = ctx->m_resolvedSuperGuids[idx].entityId;
+								streamingGroup.m_entityId = resolved.entityId;
+							}
+							else
+							{
+								cigFld::ContentList guidList(10);
+								guidList.AddContent("Full SuperGUID: ", 0);
+								for (const CryGUID& guid : streamingGroup.m_superGUID.GetGuids())
+								{
+									guidList.AddContent("$$", 1, cigTraceFld_text<cigTraceFldDef_GUID>(guid.ToString().c_str()));
+								}
+								guidList.AddContent(". Remaining SuperGUID: ", 0);
+								for (const CryGUID& guid : resolved.remainingSuperGUID)
+								{
+									guidList.AddContent("$$", 1, cigTraceFld_text<cigTraceFldDef_GUID>(guid.ToString().c_str()));
+								}
+
+								cigTrace(
+									static_cast<ESeverity>(3),
+									{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
+									"Partial SuperGUID Resolution",
+									"Universe Hierarchy Service failed to fully resolve \"$$\". ",
+									cigTraceFld_text<cigTraceFldDef_Text>(nullptr, streamingGroup.m_name.c_str()),
+									guidList);
 							}
 						}
 
@@ -624,11 +633,13 @@ void CTerritoryManager::SetupTerritoriesByConfigurationFileStart(CigPODWeakPtr<c
 					static_cast<ESeverity>(3),
 					{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
 					"SuperGUIDs Resolution Failed",
-					"Failed to resolve SuperGUIDs for territories config, error=$$",
+					"Universe Hierarchy Service failed to resolve the provided SuperGUIDs. Error: $$",
 					result.GetError());
 
 				m_modelFunctorQueue->Push([this, pRootEnt]()
 				{
+					m_pendingTerritories.clear();
+					m_pendingStreamingGroups.clear();
 					m_processingConfigReload = false;
 					InitializeTerritoryConfigByFallbackMode(pRootEnt);
 				});
@@ -655,12 +666,21 @@ void CTerritoryManager::SetupTerritoriesByConfigurationFileFinish()
 	{
 		if (!streamingGroup.m_entityId.IsValid())
 		{
+			cigFld::ContentList guidList(10);
+			guidList.AddContent("Full SuperGUID: ", 0);
+			for (const CryGUID& guid : streamingGroup.m_superGUID.GetGuids())
+			{
+				guidList.AddContent("$$", 1, cigTraceFld_text<cigTraceFldDef_GUID>(guid.ToString().c_str()));
+			}
+
 			cigTrace(
 				static_cast<ESeverity>(3),
-				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
+				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(31), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
 				"Unresolved Streaming Group",
-				"Streaming group $$ has no resolved EntityId",
-				cigTraceFld_text<cigTraceFldDef_Text>("streamingGroupName", streamingGroup.m_name.c_str()));
+				"Streaming Group used in territory has not been resolved to a valid entity id - name=\"$$\" superGUID:",
+				cigTraceFld_text<cigTraceFldDef_Asset>(nullptr, streamingGroup.m_name.c_str()),
+				cigTraceFld_text<cigTraceFldDef_Text>("name", streamingGroup.m_name.c_str()),
+				guidList);
 			continue;
 		}
 
@@ -674,13 +694,21 @@ void CTerritoryManager::SetupTerritoriesByConfigurationFileFinish()
 		}
 		else
 		{
+			cigFld::ContentList guidList(10);
+			guidList.AddContent("Full SuperGUID: ", 0);
+			for (const CryGUID& guid : streamingGroup.m_superGUID.GetGuids())
+			{
+				guidList.AddContent("$$", 1, cigTraceFld_text<cigTraceFldDef_GUID>(guid.ToString().c_str()));
+			}
+
 			cigTrace(
 				static_cast<ESeverity>(7),
 				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
 				"Unresolved Streaming Group",
-				"Streaming group $$ (entityId=$$) is not yet bound in replication model, deferring until added",
-				cigTraceFld_text<cigTraceFldDef_Text>("streamingGroupName", streamingGroup.m_name.c_str()),
-				streamingGroup.m_entityId);
+				"Streaming Group used in territory has no corresponding replicated entity in model - name=\"$$\" entityId=$$ superGUID:",
+				cigTraceFld_text<cigTraceFldDef_Text>("name", streamingGroup.m_name.c_str()),
+				cigTraceFld_entityId<cigTraceFldDef_EntityId>(streamingGroup.m_entityId),
+				guidList);
 			m_unresolvedStreamingGroups.emplace(streamingGroup.m_entityId, streamingGroup.m_territoryIndex);
 		}
 	}
@@ -693,8 +721,8 @@ void CTerritoryManager::SetupTerritoriesByConfigurationFileFinish()
 		static_cast<ESeverity>(5),
 		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
 		"Territories Config Setup Finished",
-		"Finished setting up $$ territories from config file",
-		static_cast<unsigned long>(m_territories.size()));
+		"Finished setting up $$ territories based on current configuration",
+		cigTraceFld_ulong<cigTraceFldDef_Count>("numTerritories", static_cast<unsigned long>(m_territories.size())));
 
 	if (m_onTerritoriesSetupFinished)
 	{
@@ -870,12 +898,13 @@ bool CTerritoryManager::InitializeTerritoryConfigByFallbackMode(CigPODWeakPtr<co
 
 	m_territoryMode = static_cast<ETerritoryMode>(fallbackMode);
 	cigTrace(
-		static_cast<ESeverity>(4),
+		static_cast<ESeverity>(5),
 		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-		"Territory Config Fallback Mode",
-		"Falling back to territory mode $$",
-		cigTraceFld_int<cigTraceFldDef_Int>("fallbackMode", fallbackMode));
+		"Setting up Territories in Fallback Mode",
+		"Setting up territories in fallback mode $$",
+		cigTraceFld_int<cigTraceFldDef_Int>("territoryMode", fallbackMode));
 
+	m_processingConfigReload = false;
 	SetupTerritoriesByEntityHierarchy(pRootEnt);
 	return true;
 }
@@ -1005,11 +1034,9 @@ std::optional<CTerritoryManager::SPendingConfig> CTerritoryManager::ParseTerrito
 							cigTrace(
 								static_cast<ESeverity>(3),
 								{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173), static_cast<ETraceTag>(21) },
-								"Territories Config Attributes Error",
-								"Territory #$$ streaming group #$$ has no LocationID or SuperGUID. Skipping. Source $$",
-								i,
-								j,
-								cigTraceFld_text<cigTraceFldDef_Asset>(nullptr, fileName));
+								"Territories Config Missing SuperGUID or LocationID",
+								"Streaming group $$ requires either a super GUID or a location ID",
+								groupData.m_name.c_str());
 						}
 					}
 					else
@@ -1017,8 +1044,8 @@ std::optional<CTerritoryManager::SPendingConfig> CTerritoryManager::ParseTerrito
 						cigTrace(
 							static_cast<ESeverity>(3),
 							{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173), static_cast<ETraceTag>(21) },
-							"Territories Config Attributes Error",
-							"Territory #$$ has empty streaming group #$$. Skipping. Source $$",
+							"Territories Config Name Error",
+							"Territory #$$ has nameless streaming group #$$. Skipping. Source: $$",
 							i,
 							j,
 							cigTraceFld_text<cigTraceFldDef_Asset>(nullptr, fileName));
@@ -1035,8 +1062,8 @@ std::optional<CTerritoryManager::SPendingConfig> CTerritoryManager::ParseTerrito
 		cigTrace(
 			static_cast<ESeverity>(3),
 			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173), static_cast<ETraceTag>(21) },
-			"Territories Config Load Error",
-			"Config '$$' (Version $$) did not define any Territories",
+			"Territory Config Error",
+			"Config '$$' (Version $$) failed to load! File did not define any territories",
 			cigTraceFld_text<cigTraceFldDef_Asset>(nullptr, fileName),
 			cigTraceFld_text<cigTraceFldDef_VersionString>(nullptr, std::to_string(version).c_str()));
 		return std::nullopt;
@@ -1046,7 +1073,7 @@ std::optional<CTerritoryManager::SPendingConfig> CTerritoryManager::ParseTerrito
 		static_cast<ESeverity>(5),
 		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173), static_cast<ETraceTag>(21) },
 		"Territory Config Loaded",
-		"Config '$$' (Version $$) loaded. $$ territory groups and $$ streaming groups",
+		"Config '$$' (Version $$) loaded. $$ territories and $$ streaming groups",
 		cigTraceFld_text<cigTraceFldDef_Asset>(nullptr, fileName),
 		cigTraceFld_text<cigTraceFldDef_VersionString>(nullptr, std::to_string(version).c_str()),
 		pendingTerritories.size(),
@@ -1071,6 +1098,11 @@ void CTerritoryManager::WriteCurrentTerritoryConfigurationFile(const char* file)
 	if (pUniverseHierarchy == nullptr)
 	{
 		CRY_ASSERT_MESSAGE(false, "pUniverseHierarchy");
+		cigTrace(
+			static_cast<ESeverity>(3),
+			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
+			"IUniverseHierarchyService Not Available",
+			"The IUniverseHierarchyService is not available");
 		return;
 	}
 

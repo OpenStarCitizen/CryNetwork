@@ -40,7 +40,7 @@ CCryptoRNG::CCryptoRNG()
 	int err = chacha20_prng_start(&m_prng_state);
 	if (err != CRYPT_OK)
 	{
-		CryFatalError("ChaCha20 PRNG start error: %s", error_to_string(err));
+		CryFatalError("ChaCha20 PRNG init error: %s", error_to_string(err));
 	}
 
 	err = chacha20_prng_add_entropy(reinterpret_cast<const unsigned char*>(entropy), sizeof(entropy), &m_prng_state);

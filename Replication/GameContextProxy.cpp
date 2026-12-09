@@ -176,7 +176,7 @@ uint16_t CGameContextProxy::UpdateReplicatedEntity(
 	}
 
 	IEntityPtr pEntity = pNetComponent->GetEntityPtr();
-	CRY_ASSERT_MESSAGE(pEntity->IsInitialized(), "Uninitialized entities should be filtered out before reaching here");
+	CRY_ASSERT_MESSAGE(pEntity->IsInitialized(), "Uninitialized entities should be filtered out before getting added to the dirty list");
 
 	uint16_t dirtyMask = 0x800u;
 	if (updateAll && pEntity->HasDirtyNetworkState())
@@ -286,7 +286,7 @@ uint16_t CGameContextProxy::UpdateReplicatedEntity(
 				else if (!pRepEnt->IsRoot() && !isStreamingGroupRoot && (pRepEnt->IsUnstreamable() != pNewParentRepEnt->IsUnstreamable()))
 				{
 					allowParentChange = false;
-					CRY_ASSERT_DYNAMIC_MESSAGE(false, "Streamable entities must have a streamable parent unless the entity is a streaming group root", pEntity->GetId(), pEntity->GetName(), pParentEntity->GetId(), pParentEntity->GetName());
+					CRY_ASSERT_DYNAMIC_MESSAGE(false, "Streamable entities must have a streamable parent unless the entity is also a streaming group root. Unstreamable entities must have an unstreamable parent. id=%llu name=\"%s\" parent id=%llu name=\"%s\"", pEntity->GetId(), pEntity->GetName(), pParentEntity->GetId(), pParentEntity->GetName());
 				}
 			}
 
@@ -386,15 +386,15 @@ uint16_t CGameContextProxy::UpdateReplicatedEntity(
 	{
 		if (pRepEnt->IsUnstreamable() && !pRepEnt->IsRoot())
 		{
-			CRY_ASSERT_DYNAMIC_MESSAGE(false, "Unstreamable entities should never change between being a streaming group root", pEntity->GetId(), pEntity->GetName());
+			CRY_ASSERT_DYNAMIC_MESSAGE(false, "Unstreamable entities should never change between being a streaming group root and not - id=%llu name=\"%s\"", pEntity->GetId(), pEntity->GetName());
 		}
 		else if (!pRepEnt->IsRoot())
 		{
-			CRY_ASSERT_DYNAMIC_MESSAGE(false, "Only replication root entities can change their streaming group root", pEntity->GetId());
+			CRY_ASSERT_DYNAMIC_MESSAGE(false, "Only replication root entities can change their streaming group root status. Entity id is %llu.", pEntity->GetId());
 		}
 		else if (!isStreamingGroupRoot && pNewParentRepEnt.IsValid() && (pNewParentRepEnt->IsUnstreamable() != pRepEnt->IsUnstreamable()))
 		{
-			CRY_ASSERT_DYNAMIC_MESSAGE(false, "Unless the entity is a streaming group root, streamable entities must have a streaming group root parent", pEntity->GetId(), pEntity->GetName(), pParentEntity->GetId(), pParentEntity->GetName());
+			CRY_ASSERT_DYNAMIC_MESSAGE(false, "Unless the entity is a streaming group root, streamable entities must have a streamable parent and unstreamable entities must have an unstreamable parent - id=%llu name=\"%s\" parent id=%llu name=\"%s\"", pEntity->GetId(), pEntity->GetName(), pParentEntity->GetId(), pParentEntity->GetName());
 		}
 		else
 		{
@@ -539,7 +539,7 @@ void CGameContextProxy::RecvBindBatchBegin(
 		{
 			if (net_debug_netbindbatches > 1)
 			{
-				CryLogAlways("[net][bind][batch] %s: batchId[%u] - deferred finalize callback", "CGameContextProxy::RecvBindBatchBegin", batchId);
+				CryLogAlways("[net][bind][batch] %s: batchId[%u] - loading complete", "CGameContextProxy::RecvBindBatchBegin", batchId);
 			}
 			if (asyncSpawnsCompletedCallback)
 			{

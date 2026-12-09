@@ -157,7 +157,7 @@ CigResult<IContextEstablishTask::EResult, SDisconnectionInfo> CCET_PullRootUnstr
 		m_pView->PullRootUnstreamables(m_result);
 		if (gEnv->pDevTools != nullptr)
 		{
-			gEnv->pDevTools->GetUniverseTools()->SetStatus(1, "Waiting root unstreamables");
+			gEnv->pDevTools->GetUniverseTools()->SetStatus(1, "Waiting for universe root unstreamables");
 		}
 		m_bStartup = false;
 	}

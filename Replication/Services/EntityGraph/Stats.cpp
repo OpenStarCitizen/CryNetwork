@@ -71,47 +71,56 @@ namespace cig
 				m_pQueryCounter.emplace_back(pMetrics->CreateCounter(
 					Metrics::Domain::eg_query,
 					Metrics::Metric::outgoing,
-					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryCounter" } }));
+					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryCounter" } },
+					"Counter of issued queries"));
 
 				m_pQueryResponseCounter.emplace_back(pMetrics->CreateCounter(
 					Metrics::Domain::eg_query,
 					Metrics::Metric::incoming,
-					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryResponseCounter" } }));
+					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryResponseCounter" } },
+					"Counter of query responses"));
 
 				m_pQueryResponseNodeCount.emplace_back(pMetrics->CreateCounter(
 					Metrics::Domain::eg_query,
 					Metrics::Metric::incoming,
-					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryResponseNodeCount" } }));
+					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryResponseNodeCount" } },
+					"Cointer of nodes per response"));
 
 				m_pQueryCompleteCounter.emplace_back(pMetrics->CreateCounter(
 					Metrics::Domain::eg_query,
 					Metrics::Metric::incoming,
-					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryCompleteCounter" } }));
+					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryCompleteCounter" } },
+					"Counter of queries completed"));
 
 				m_pQueryCompleteNodeCount.emplace_back(pMetrics->CreateCounter(
 					Metrics::Domain::eg_query,
 					Metrics::Metric::incoming,
-					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryCompleteNodeCount" } }));
+					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryCompleteNodeCount" } },
+					"Counter of nodes in a completed request"));
 
 				m_pQueryCompletePartCount.emplace_back(pMetrics->CreateCounter(
 					Metrics::Domain::eg_query,
 					Metrics::Metric::incoming,
-					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryCompletePartCount" } }));
+					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryCompletePartCount" } },
+					"Counter of parts to complete a query"));
 
 				m_pQueryProcessingNodeCount.emplace_back(pMetrics->CreateCounter(
 					Metrics::Domain::eg_query,
 					Metrics::Metric::incoming,
-					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryProcessingNodeCount" } }));
+					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryProcessingNodeCount" } },
+					"Counter of the number of nodes that are being processed"));
 
 				m_pQueryProcessingSnapshotCount.emplace_back(pMetrics->CreateCounter(
 					Metrics::Domain::eg_query,
 					Metrics::Metric::incoming,
-					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryProcessingSnapshotCount" } }));
+					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryProcessingSnapshotCount" } },
+					"Counter of the number of snapshots that are being processed"));
 
 				m_pQueryProcessingEdgeCount.emplace_back(pMetrics->CreateCounter(
 					Metrics::Domain::eg_query,
 					Metrics::Metric::incoming,
-					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryProcessingEdgeCount" } }));
+					std::map<std::string, std::string>{ { "type", szType }, { "metric", "QueryProcessingEdgeCount" } },
+					"Counter of the number of edges that are being processed"));
 			}
 
 			if (config.module_eg_query.m_value >= 2)
@@ -120,43 +129,50 @@ namespace cig
 					Metrics::Domain::eg_query,
 					Metrics::Metric::incoming,
 					std::map<std::string, std::string>{ { "metric", "QueryResultDelay" } },
-					g_responseDelayBuckets);
+					g_responseDelayBuckets,
+					"Query result delay");
 
 				m_pQueryResponseDelay = pMetrics->CreateHistogram(
 					Metrics::Domain::eg_query,
 					Metrics::Metric::incoming,
 					std::map<std::string, std::string>{ { "metric", "QueryResponseDelay" } },
-					g_responseDelayBuckets);
+					g_responseDelayBuckets,
+					"Query response delay");
 
 				m_pQueryCompleteDelay = pMetrics->CreateHistogram(
 					Metrics::Domain::eg_query,
 					Metrics::Metric::incoming,
 					std::map<std::string, std::string>{ { "metric", "QueryCompleteDelay" } },
-					g_responseDelayBuckets);
+					g_responseDelayBuckets,
+					"Query complete delay");
 
 				m_pQueryProcessingDelay = pMetrics->CreateHistogram(
 					Metrics::Domain::eg_query,
 					Metrics::Metric::incoming,
 					std::map<std::string, std::string>{ { "metric", "QueryProcessingDelay" } },
-					g_responseDelayBuckets);
+					g_responseDelayBuckets,
+					"Query processing delay");
 
 				m_pQuerySnapshotProcessingDelay = pMetrics->CreateHistogram(
 					Metrics::Domain::eg_query,
 					Metrics::Metric::incoming,
 					std::map<std::string, std::string>{ { "metric", "QuerySnapshotProcessingDelay" } },
-					g_responseDelayBuckets);
+					g_responseDelayBuckets,
+					"Query snapshot processing delay");
 
 				m_pQueryNodeProcessingDelay = pMetrics->CreateHistogram(
 					Metrics::Domain::eg_query,
 					Metrics::Metric::incoming,
 					std::map<std::string, std::string>{ { "metric", "QueryNodeProcessingDelay" } },
-					g_responseDelayBuckets);
+					g_responseDelayBuckets,
+					"Query node processing delay");
 
 				m_pQueryEdgeProcessingDelay = pMetrics->CreateHistogram(
 					Metrics::Domain::eg_query,
 					Metrics::Metric::incoming,
 					std::map<std::string, std::string>{ { "metric", "QueryEdgeProcessingDelay" } },
-					g_responseDelayBuckets);
+					g_responseDelayBuckets,
+					"Query edge processing delay");
 			}
 
 			m_doneInit = true;

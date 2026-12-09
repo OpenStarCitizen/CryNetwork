@@ -4,6 +4,7 @@
 #include <limits>
 #include <utility>
 
+#include "Network.h"
 #include "Replication/CET_ReplicationView.h"
 #include "Gateway/ConnectionIdManager.h"
 #include "Replication/ContextEstablisher.h"
@@ -98,20 +99,25 @@ void CReplicationViewSaveGame::SendChangeAuthority(const eastl::span<CigPODWeakP
 {
 }
 
-void CReplicationViewSaveGame::SaveReplicationModel(ISaveGameSerializerHelper& helper)
+void CReplicationViewSaveGame::SaveReplicationModel(ISaveGameSerializerHelper& helper) const
 {
-	CigPODWeakPtr<const CReplicatedEntity> pRootRepEnt = m_pReplicationModel->ExternalGetRootReplicatedEntity();
-	if (!pRootRepEnt.IsValid())
-	{
-		return;
-	}
+	CNetwork* pNetwork = CNetwork::Get();
+	pNetwork->SetIsSavingReplicationLayer(true);
+	static const cig::static_function_name fn(__FUNCSIG__);
+	pNetwork->GetGlobalLock().RLock(fn, "", true);
 
-	helper.BeginSaveGroup(cig::static_string("ReplicationModel"), 1);
-	SaveReplicationModelRecursively(helper, pRootRepEnt);
+	gEnv->pGame->GetISaveManager()->UpdateSlotDataDuringReplicationSave();
+
+	const CigPODWeakPtr<const CReplicatedEntity> pRootReplicatedEntity = m_pReplicationModel->ExternalGetRootReplicatedEntity();
+	helper.BeginSaveGroup(cig::static_string("ReplicationModel"), 0);
+	SaveReplicationModelRecursively(helper, pRootReplicatedEntity);
 	helper.EndGroup();
+
+	pNetwork->SetIsSavingReplicationLayer(false);
+	pNetwork->GetGlobalLock().RUnlock();
 }
 
-void CReplicationViewSaveGame::SaveReplicationModelRecursively(ISaveGameSerializerHelper& helper, CigPODWeakPtr<const CReplicatedEntity> pRepEnt)
+void CReplicationViewSaveGame::SaveReplicationModelRecursively(ISaveGameSerializerHelper& helper, CigPODWeakPtr<const CReplicatedEntity> pRepEnt) const
 {
 	if (!pRepEnt.IsValid())
 	{
@@ -119,7 +125,6 @@ void CReplicationViewSaveGame::SaveReplicationModelRecursively(ISaveGameSerializ
 	}
 
 	const eastl::vector<CigPODWeakPtr<CReplicatedEntity>>& children = pRepEnt->GetChildEntities();
-	CRY_ASSERT_MESSAGE(children.size() < std::numeric_limits<TSaveGameChildrenCount>::max(), "Number of children is higher than max");
 
 	helper.BeginSaveGroup(cig::static_string("Entity"), static_cast<TSaveGameChildrenCount>(children.size()));
 	SaveReplicatedEntityData(helper, pRepEnt);
@@ -132,7 +137,7 @@ void CReplicationViewSaveGame::SaveReplicationModelRecursively(ISaveGameSerializ
 	helper.EndGroup();
 }
 
-void CReplicationViewSaveGame::SaveReplicatedEntityData(ISaveGameSerializerHelper& helper, CigPODWeakPtr<const CReplicatedEntity> pRepEnt)
+void CReplicationViewSaveGame::SaveReplicatedEntityData(ISaveGameSerializerHelper& helper, CigPODWeakPtr<const CReplicatedEntity> pRepEnt) const
 {
 	const EntityId entityId = pRepEnt->GetEntityId();
 	helper.SetAttribute(cig::static_string("Id"), entityId);

@@ -7,7 +7,7 @@
 #include "CigDynamicBitSet.h"
 #include "CigPODWeakPtr.h"
 #include "CryEntitySystem/IEntity.h"
-#include "Gateway/SequenceNumber.h"
+#include <Network/SequenceNumber.h>
 #include "Serialized/SerializedEntityLayout.h"
 
 class CReplicationView;
@@ -191,6 +191,11 @@ public:
 	EBindState GetBindState() const
 	{
 		return m_bindState;
+	}
+
+	bool IsEnabled() const
+	{
+		return m_bindState == EBindState::Bound;
 	}
 
 private:

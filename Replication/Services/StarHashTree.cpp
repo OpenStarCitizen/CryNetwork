@@ -62,7 +62,7 @@ StarHash CReplicatedEntityStarHashTree::SNode_Cold::GetStarHash() const
 	const Vec3_tpl<double> center = (cellBounds.min + cellBounds.max) * 0.5 - Vec3_tpl<double>(kStarHashCoordinateBias);
 	const double radius = (cellBounds.max.x - cellBounds.min.x) * 0.5;
 	StarHash result;
-	StarHash::s_pEncodeValue(&center, radius, &result);
+	StarHash::s_pEncodeValue(center, radius, result);
 	return result;
 }
 
@@ -167,7 +167,7 @@ void CReplicatedEntityStarHashTree::PatchUnstreamableHostBounds(
 
 	rPosition = pHostReplicatedEntity->GetTransform().Get() * rPosition;
 	StarHash newStarHash;
-	StarHash::s_pEncodeValue(&rPosition, rStreamingGroupRadius, &newStarHash);
+	StarHash::s_pEncodeValue(rPosition, rStreamingGroupRadius, newStarHash);
 
 	if (m_previousStarHash != nullptr)
 	{
@@ -203,7 +203,7 @@ void CReplicatedEntityStarHashTree::OnUnstreamableHostBoundsChanged(
 
 	const Vec3_tpl<double> vOldLocalCenter = m_pHostReplicatedEntity->GetTransform().Get().GetInverted() * rOldObjectSphere.center;
 	StarHash oldStarHash;
-	StarHash::s_pEncodeValue(&vOldLocalCenter, rOldObjectSphere.radius, &oldStarHash);
+	StarHash::s_pEncodeValue(vOldLocalCenter, rOldObjectSphere.radius, oldStarHash);
 
 	CigPODWeakPtr<CReplicatedEntity> pHostEntity = m_pHostReplicatedEntity;
 	itParentHostRadixTree->second.pRadixTree->Update(
@@ -231,7 +231,7 @@ void CReplicatedEntityStarHashTree::Insert(
 	const Sphere_tpl<double> oldObjectSphere = GetObjectSphere();
 
 	StarHash rStarHash;
-	StarHash::s_pEncodeValue(&vPosition, fStreamingGroupRadius, &rStarHash);
+	StarHash::s_pEncodeValue(vPosition, fStreamingGroupRadius, rStarHash);
 
 	const Vec3_tpl<double> vAdjustedPos = vPosition + Vec3_tpl<double>(kStarHashCoordinateBias);
 
@@ -285,7 +285,7 @@ void CReplicatedEntityStarHashTree::Update(
 	const Sphere_tpl<double> oldObjectSphere = GetObjectSphere();
 
 	StarHash rStarHash;
-	StarHash::s_pEncodeValue(&vPosition, fStreamingGroupRadius, &rStarHash);
+	StarHash::s_pEncodeValue(vPosition, fStreamingGroupRadius, rStarHash);
 
 	const Vec3_tpl<double> vAdjustedPos = vPosition + Vec3_tpl<double>(kStarHashCoordinateBias);
 
@@ -998,7 +998,7 @@ bool CReplicatedEntityStarHashTree::TryToSplitNodeIntoChildren(const NodeH hNode
 		const bool bIsDynamic = rEntry.bIsDynamicObject;
 
 		StarHash objStarHash;
-		StarHash::s_pEncodeValue(&vObjPos, fRadius, &objStarHash);
+		StarHash::s_pEncodeValue(vObjPos, fRadius, objStarHash);
 
 		const uint8_t nChildSpatialIdx = ComputeChildSpatialIndex(objStarHash, nLevel);
 		const uint64_t nChildMask = 1ull << nChildSpatialIdx;

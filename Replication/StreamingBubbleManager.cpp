@@ -19,7 +19,7 @@ void CStreamingBubbleManager::ReadUpdateBubblesFromGame()
 	CIG_PROFILE_FUNCTION(ePS_Network);
 
 	std::vector<SActiveStreamingBubble, TempAllocator<SActiveStreamingBubble>> activeBubbles;
-	gEnv->pEntitySystem->GetStreamingManager()->GatherUpdateBubbles(activeBubbles);
+	gEnv->pEntitySystem->GetStreamingManager()->GetActiveStreamingBubbles(activeBubbles);
 
 	for (SActiveStreamingBubble& bubble : activeBubbles)
 	{
@@ -182,10 +182,9 @@ bool CStreamingBubbleManager::CheckAndTrackNewEntityLifetimeBubble(const SCached
 			static_cast<ESeverity>(3),
 			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(165) },
 			"Duplicate Entity Lifetime Bubble",
-			"Only a single entity lifetime bubble can be assosicated with a given entity at one time. DuplicateId[$$] TargetEntityId[$$] ViewIndex[$$]",
+			"Only one entity lifetime bubble can be assosicated with a given connection. BubbleId[$$] ViewIndex[$$]",
 			STraceScope::GetTraceId(),
 			bubble.m_uuid,
-			bubble.m_parentEntityId,
 			viewIndex);
 		return false;
 	}
@@ -373,36 +372,53 @@ void CStreamingBubbleManager::UpdateBindCulling(const CCigBitSet<1024>& allEntit
 				if (!pCurrent->IsPlayer() && pCurrent->IsInstanced())
 				{
 					visitedInstances.push_back(pCurrent);
+					bool matchedAnySlot = false;
+					bool mismatchDetected = false;
+					size_t fallbackSlot = 1;
 					if (visitedInstances.size() == 1 && cachedBubble.m_streamInInstanceEntityIds[0] != INVALID_ENTITYID)
 					{
 						for (size_t slotIdx = 0; slotIdx < 2; ++slotIdx)
 						{
 							if (cachedBubble.m_streamInInstanceEntityIds[slotIdx] == pCurrent->GetEntityId())
 							{
-								instanceEntityIds[slotIdx] = pCurrent->GetEntityId();
+								matchedAnySlot = true;
+								break;
 							}
 						}
-						if (instanceEntityIds[0] != cachedBubble.m_streamInInstanceEntityIds[0] &&
-							instanceEntityIds[1] != cachedBubble.m_streamInInstanceEntityIds[1])
+						if (!matchedAnySlot)
 						{
-							if (cachedBubble.m_lastInstanceMismatchId != pCurrent->GetEntityId())
+							for (size_t emptySlot = 0; emptySlot < 2; ++emptySlot)
 							{
-								cachedBubble.m_lastInstanceMismatchId = pCurrent->GetEntityId();
+								if (instanceEntityIds[emptySlot] == INVALID_ENTITYID)
+								{
+									fallbackSlot = emptySlot;
+									break;
+								}
+							}
+							mismatchDetected = true;
+							instanceEntityIds[fallbackSlot] = pCurrent->GetEntityId();
+						}
+						if (mismatchDetected)
+						{
+							if (cachedBubble.m_lastInstanceMismatchId != instanceEntityIds[fallbackSlot])
+							{
 								cigTrace(
 									static_cast<ESeverity>(6),
 									{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(165) },
 									"Instance Entity Mismatch Start",
-									"Bubble is in a part of an instanced hierarchy that does not match its set instance id. BubbleId[$$] BubbleInstanceId(slot$$)[$$] CurrentInstanceId[$$] TargetEntity[entityId=$$, lookupId={$$, $$}, className=\"$$\", classCrc=$$]",
+									"The instance id on the entity did not match the instance that was found as part of the target hierarchy. BubbleId[$$] BubbleInstanceId(slot$$)[$$] LastMismatchInstanceId[$$] CurrentMismatchInstanceId[$$] TargetEntity[entityId=$$, lookupId={$$, $$}, className=\"$$\", classCrc=$$]",
 									STraceScope::GetTraceId(),
 									cachedBubble.m_uuid,
-									0,
-									cachedBubble.m_streamInInstanceEntityIds[0],
-									pCurrent->GetEntityId(),
+									static_cast<int>(fallbackSlot),
+									cachedBubble.m_streamInInstanceEntityIds[fallbackSlot],
+									cachedBubble.m_lastInstanceMismatchId,
+									instanceEntityIds[fallbackSlot],
 									cachedBubble.m_pTargetReplicatedEntity->GetEntityId(),
 									cachedBubble.m_pTargetReplicatedEntity->GetLookupId().m_index,
 									cachedBubble.m_pTargetReplicatedEntity->GetLookupId().m_salt,
 									cachedBubble.m_pTargetReplicatedEntity->GetEntityClassName(),
 									cachedBubble.m_pTargetReplicatedEntity->GetEntityClassCRC());
+								cachedBubble.m_lastInstanceMismatchId = instanceEntityIds[fallbackSlot];
 							}
 						}
 						else if (cachedBubble.m_lastInstanceMismatchId != INVALID_ENTITYID)
@@ -414,7 +430,7 @@ void CStreamingBubbleManager::UpdateBindCulling(const CCigBitSet<1024>& allEntit
 								"Bubble is no longer in a part of an instanced hierarchy that does not match its set instance id. BubbleId[$$] BubbleInstanceId(slot$$)[$$] LastMismatchInstanceId[$$] CurrentInstanceId(slot0)[$$] TargetEntity[entityId=$$, lookupId={$$, $$}, className=\"$$\", classCrc=$$]",
 								STraceScope::GetTraceId(),
 								cachedBubble.m_uuid,
-								0,
+								static_cast<int>(fallbackSlot),
 								cachedBubble.m_streamInInstanceEntityIds[0],
 								cachedBubble.m_lastInstanceMismatchId,
 								instanceEntityIds[0],
@@ -493,7 +509,7 @@ void CStreamingBubbleManager::UpdateBindCulling(const CCigBitSet<1024>& allEntit
 		queryBubble.nStreamInInstanceEntityIds[0] = instanceEntityIds[0];
 		queryBubble.nStreamInInstanceEntityIds[1] = instanceEntityIds[1];
 		queryBubble.solarSystemRoot = solarSystemRootId;
-		StarHash::s_pEncodeValue(&queryBubble.vStreamingPosition, 0.0, &queryBubble.starHash);
+		StarHash::s_pEncodeValue(queryBubble.vStreamingPosition, 0.0, queryBubble.starHash);
 
 		arrBuildStarHashServiceQuery.push_back(queryBubble);
 	}

@@ -9,9 +9,12 @@
 #include <limits>
 #include <utility>
 
+#include <CigServices/CigErrorClassification.h>
 #include <CigServices/ICIGPushSystem.h>
+#include <CigServices/ICIGPushSystemPublisher.h>
 #include <CigServices/ICIGServices.h>
 #include <CryCore/Assert/CigAssert.h>
+#include <CryCore/Error/CigRichError.h>
 #include <CryCore/Math/Cry_Math.h>
 #include <CryCore/ToolsHelpers/CRC32.h>
 #include <CrySystem/IConsole.h>
@@ -20,6 +23,8 @@
 #include <CrySystem/Profiling/CigProfile.h>
 #include <CrySystem/Trace/TraceMacros.h>
 #include <CryThreading/IJobManager.h>
+#include <sc/external/common/command/v1/command.pb.h>
+#include <sc/game/shard_sup/v1/shard_sup.pb.h>
 
 #include "NetCVars.h"
 #include "Network.h"
@@ -32,8 +37,8 @@
 
 SEntityGraphConfig::SEntityGraphConfig(StartupConfig::IConfigManager* pManager)
 	: StartupConfig::IConfig(pManager, "net_rl", "entity_graph", "RL EntityGraph configuration")
-	, query_variable_filtering(this, "query_variable_filtering", "Enable variable filtering in entity graph queries", false)
-	, stow_variable_filtering(this, "stow_variable_filtering", "Enable variable filtering in entity graph stows", false)
+	, query_variable_filtering(this, "query_variable_filtering", "", false)
+	, stow_variable_filtering(this, "stow_variable_filtering", "", false)
 {
 }
 
@@ -56,6 +61,32 @@ static sc::internal::services::entitygraph::v1::QueryPurpose ConvertPurpose(cig:
 	default:
 		CRY_ASSERT_MESSAGE(false, "Unhandled purpose value");
 		return sc::internal::services::entitygraph::v1::QUERY_PURPOSE_UNSPECIFIED;
+	}
+}
+
+static sc::external::services::entitygraph::v1::TransMutationPurpose ConvertPurpose(EntityGraph::EPurpose purpose)
+{
+	switch (static_cast<int>(purpose))
+	{
+	case 0:
+		return static_cast<sc::external::services::entitygraph::v1::TransMutationPurpose>(0);
+	case 1:
+		return static_cast<sc::external::services::entitygraph::v1::TransMutationPurpose>(1);
+	case 2:
+		return static_cast<sc::external::services::entitygraph::v1::TransMutationPurpose>(2);
+	case 3:
+		return static_cast<sc::external::services::entitygraph::v1::TransMutationPurpose>(3);
+	case 4:
+		return static_cast<sc::external::services::entitygraph::v1::TransMutationPurpose>(4);
+	default:
+		cigTrace(
+			static_cast<ESeverity>(3),
+			{ static_cast<ETraceTag>(224), static_cast<ETraceTag>(50) },
+			"Unhandled Purpose",
+			"Unhandled purpose value: $$",
+			STraceScope::GetTraceId(),
+			static_cast<int>(purpose));
+		return static_cast<sc::external::services::entitygraph::v1::TransMutationPurpose>(0);
 	}
 }
 
@@ -92,11 +123,12 @@ std::string CEntityGraphService::SRequestId::ToString() const
 
 	CryStackStringT<char, 512> formatted;
 	formatted.Format(
-		"eid:%llu, eseq:%u, mseq:%u - %s",
+		"eid:%llu, eseq:%u, mseq:%u",
 		static_cast<unsigned long long>(m_entityId.m_value),
 		static_cast<unsigned int>(m_entitySequenceNumber.GetValue()),
-		static_cast<unsigned int>(m_mutationSequenceNumber.GetValue()),
-		CryGUID::Destruct(uuid).c_str());
+		static_cast<unsigned int>(m_mutationSequenceNumber.GetValue()));
+	formatted.append(" - ");
+	formatted.append(CryGUID::Destruct(uuid).c_str());
 	return std::string(formatted.c_str(), formatted.length());
 }
 
@@ -272,13 +304,14 @@ bool CEntityGraphService::CEntityGraphResponseProcessor::ProcessEdge(
 		if (!bMatchesRoot)
 		{
 			cigTrace(
-				static_cast<ESeverity>(4),
-				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(109) },
+				static_cast<ESeverity>(3),
+				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113) },
 				"QueryResultUnknownEdge",
-				"Child entity [$$] has parent [$$] outside of returned query results",
+				"Edge which ends at unknown entity, but does not start or end at query root. StartId={$$} EndId={$$} QueryRoot={$$}",
 				STraceScope::GetTraceId(),
 				cigTraceFld_entityId<cigTraceFldDef_EntityId>(startId),
-				cigTraceFld_entityId<cigTraceFldDef_EntityId>(endId));
+				cigTraceFld_entityId<cigTraceFldDef_EntityId>(endId),
+				cigTraceFld_entityId<cigTraceFldDef_EntityId>(m_params->m_queryRoot));
 		}
 		return true;
 	}
@@ -298,12 +331,11 @@ bool CEntityGraphService::CEntityGraphResponseProcessor::ProcessEdge(
 
 	cigTrace(
 		static_cast<ESeverity>(3),
-		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(109) },
+		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113) },
 		"EdgeWithUnknownEntity",
-		"Query result contains edge referencing unknown child entity [$$] for parent [$$]",
+		"Edge which starts at unknown entity found, this should never happen. StartId={$$}",
 		STraceScope::GetTraceId(),
-		cigTraceFld_entityId<cigTraceFldDef_EntityId>(startId),
-		cigTraceFld_entityId<cigTraceFldDef_EntityId>(endId));
+		cigTraceFld_entityId<cigTraceFldDef_EntityId>(startId));
 
 	pQueryContext->m_code = eEGRC_FAILED_DATA_HIERARCHY;
 	if (pQueryContext->m_endCallback)
@@ -362,19 +394,11 @@ SNetworkBindParams CEntityGraphService::CEntityGraphResponseProcessor::CreateEnt
 	{
 		cigTrace(
 			static_cast<ESeverity>(3),
-			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(109) },
+			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113) },
 			"NodePropertiesInvalidTransform",
-			"Entity [$$] has invalid transform in entity graph response, pos: ($$, $$, $$) quat: ($$, $$, $$, $$) scale: $$",
+			"Invalid transform in node properties for EntityId[$$]",
 			STraceScope::GetTraceId(),
-			cigTraceFld_entityId<cigTraceFldDef_EntityId>(entityId),
-			pos.x,
-			pos.y,
-			pos.z,
-			quat.w,
-			quat.v.x,
-			quat.v.y,
-			quat.v.z,
-			scale);
+			entityId);
 	}
 
 	bindParams.m_properties.m_replicatedTags.reserve(static_cast<size_t>(entityProperties.tags_size()));
@@ -394,12 +418,11 @@ SNetworkBindParams CEntityGraphService::CEntityGraphResponseProcessor::CreateEnt
 			{
 				cigTrace(
 					static_cast<ESeverity>(3),
-					{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(109) },
+					{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113) },
 					"NodePropertiesInvalidRadius",
-					"Entity [$$] has non-finite streaming radius $$",
+					"Invalid streaming radius in node properties for EntityId[$$]",
 					STraceScope::GetTraceId(),
-					cigTraceFld_entityId<cigTraceFldDef_EntityId>(entityId),
-					radius);
+					entityId);
 			}
 			else if (radius >= 0.0f)
 			{
@@ -441,10 +464,10 @@ uint32_t CEntityGraphService::CEntityGraphResponseProcessor::ConvertAttachmentTy
 			return portCrc;
 		}
 		cigTrace(
-			static_cast<ESeverity>(4),
-			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(109) },
+			static_cast<ESeverity>(3),
+			{ static_cast<ETraceTag>(223), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113) },
 			"Unhandled Attachment Type",
-			"Unhandled attachment port crc [$$] for socket attachment type",
+			"Unhandled Attachment Type: %u",
 			STraceScope::GetTraceId(),
 			portCrc);
 		return 649247729u;
@@ -488,89 +511,6 @@ CEntityGraphService::~CEntityGraphService()
 
 void CEntityGraphService::InitEntityGraphStream()
 {
-	const int numStreams = CNetCVars::Get().net_entity_graph_stream_writer_num_streams->GetIVal();
-	if (numStreams > 0)
-	{
-		SStreamWriterDesc<BidirectionalStreamDesc<
-			sc::internal::services::entitygraph::v1::EntityMutationStreamResponse,
-			sc::internal::services::entitygraph::v1::EntityMutationStreamRequest>> writerDesc;
-		writerDesc.retries = static_cast<unsigned int>(-1);
-		writerDesc.retry_policy = eRetryPolicy_Default;
-		writerDesc.subsystem = PROFILE_NETWORK;
-		writerDesc.onStreamStarted = [](unsigned int streamId)
-		{
-			cigTrace(
-				static_cast<ESeverity>(7),
-				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(109) },
-				"InitEntityGraphStream",
-				"EntityGraphMutate stream started [StreamId: $$]",
-				STraceScope::GetTraceId(),
-				cigTraceFld_uint("StreamId", streamId));
-		};
-		writerDesc.onStreamClosed = [](unsigned int streamId)
-		{
-			cigTrace(
-				static_cast<ESeverity>(4),
-				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(109) },
-				"InitEntityGraphStream",
-				"EntityGraphMutate stream closed [StreamId: $$]",
-				STraceScope::GetTraceId(),
-				cigTraceFld_uint("StreamId", streamId));
-		};
-		writerDesc.onStreamMessage = [this](
-			unsigned int,
-			sc::internal::services::entitygraph::v1::EntityMutationStreamResponse&& response)
-		{
-			for (const sc::internal::services::entitygraph::v1::MutationResult& result : response.results())
-			{
-				const STraceId traceId;
-				const SRequestId reqId(traceId, result.id().c_str());
-				const bool bSuccess = result.status().code() == 0;
-				if (reqId.m_entityId != INVALID_ENTITYID)
-				{
-					{
-						CryAutoLock<CIGCriticalSection> lock(m_inflightTrackedUpdatesLock);
-						const std::unordered_map<EntityId, SResendableRequest>::iterator it = m_inflightTrackedUpdates.find(reqId.m_entityId);
-						if (it != m_inflightTrackedUpdates.end() && it->second.m_requestId.m_mutationSequenceNumber == reqId.m_mutationSequenceNumber)
-						{
-							m_inflightTrackedUpdates.erase(it);
-						}
-					}
-
-					CryAutoLock<CIGCriticalSection> ackLock(m_mutationAcknowledgmentQueueLock);
-					SQueuedMutationAcknowledgment ack;
-					ack.m_requestId = reqId;
-					ack.m_acknowledgeSuccess = bSuccess;
-					m_mutationAcknowledgmentQueue.push(ack);
-				}
-			}
-		};
-		writerDesc.onStreamError = [](unsigned int streamId, const CigError& error)
-		{
-			cigTrace(
-				static_cast<ESeverity>(4),
-				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(109) },
-				"InitEntityGraphStream",
-				"EntityGraphMutate stream error [StreamId: $$] error: $$",
-				STraceScope::GetTraceId(),
-				cigTraceFld_uint("StreamId", streamId),
-				error);
-			return eStreamErrorHandling_Retry;
-		};
-
-		m_pStreamWriter = std::make_unique<CAsyncStreamWriter<
-			sc::internal::services::entitygraph::v1::EntityGraphService,
-			SStreamWriterDesc<BidirectionalStreamDesc<
-				sc::internal::services::entitygraph::v1::EntityMutationStreamResponse,
-				sc::internal::services::entitygraph::v1::EntityMutationStreamRequest>>>>(
-			*m_client,
-			&sc::internal::services::entitygraph::v1::EntityGraphService::Stub::PrepareAsyncEntityMutationStream,
-			std::move(writerDesc),
-			static_cast<uint32_t>(numStreams),
-			"EntityGraphMutate");
-		return;
-	}
-
 	if (m_pStream)
 	{
 		m_pStream->Close();
@@ -590,30 +530,56 @@ void CEntityGraphService::InitEntityGraphStream()
 				sc::internal::services::entitygraph::v1::EntityMutationStreamResponse,
 				sc::internal::services::entitygraph::v1::EntityMutationStreamRequest>>& writer)
 	{
+		CIG_PROFILE_FUNCTION(PROFILE_NETWORK);
 		CryAutoLock<CIGCriticalSection> lock(m_mutationSlidingWindow.m_lock);
-		const float rateOverride = CNetCVars::Get().net_entity_graph_write_debug_leak_override;
-		const float targetRate = (rateOverride > 0.0f) ? rateOverride : m_rateLimiter.GetRate();
-		while (m_mutationSlidingWindow.m_sequenceUnsent < m_mutationSlidingWindow.m_sequenceNext)
+		CRY_ASSERT(m_mutationSlidingWindow.m_sequenceNext >= m_mutationSlidingWindow.m_sequenceUnsent);
+		CRY_ASSERT(m_mutationSlidingWindow.m_sequenceUnsent >= m_mutationSlidingWindow.m_sequenceUnacknowledged);
+
+		const uint32_t unsentCount = m_mutationSlidingWindow.m_sequenceNext.GetValue() - m_mutationSlidingWindow.m_sequenceUnsent.GetValue();
+		if (unsentCount != 0)
 		{
-			if (targetRate > 0.0f && m_writeBucket.GetCurrentLevel() >= targetRate)
+			const size_t queueIndex = static_cast<size_t>(
+				m_mutationSlidingWindow.m_sequenceUnsent.GetValue() - m_mutationSlidingWindow.m_sequenceUnacknowledged.GetValue());
+			SMutationSlidingWindow::SQueuedRequest& queuedReq = m_mutationSlidingWindow.m_queue.at(queueIndex);
+			if (queuedReq.m_request.has_body() && queuedReq.m_request.body().commands_size() != 0)
 			{
-				break;
+				bool bPushedTrace = false;
+				const STraceId zeroTrace;
+				if (std::memcmp(&queuedReq.m_requestId.m_traceId, &zeroTrace, sizeof(STraceId)) != 0)
+				{
+					bPushedTrace = true;
+					STraceScope::Push(queuedReq.m_requestId.m_traceId);
+				}
+
+				writer.Write(sc::internal::services::entitygraph::v1::EntityMutationStreamRequest(queuedReq.m_request));
+
+				const CTimeValue now = gEnv->pTimer->GetAsyncTime();
+				const float delaySec = (std::max)(0.0f, static_cast<float>((now - queuedReq.m_asyncTimeAdded).GetSecondsAsDouble()));
+				const float blend = std::clamp(CNetCVars::Get().net_entity_graph_write_speed_blend, 0.0f, 1.0f);
+				m_mutationSlidingWindow.m_delay = m_mutationSlidingWindow.m_delay * (1.0f - blend) + delaySec * blend;
+				++m_mutationSlidingWindow.m_sends;
+
+				if (bPushedTrace)
+				{
+					STraceScope::Pop();
+				}
 			}
-			const uint32_t diffFromBase =
-				m_mutationSlidingWindow.m_sequenceUnsent.GetValue() - m_mutationSlidingWindow.m_sequenceUnacknowledged.GetValue();
-			const size_t queueIndex = static_cast<size_t>(diffFromBase);
-			if (queueIndex >= m_mutationSlidingWindow.m_queue.size())
+			else
 			{
-				break;
+				queuedReq.m_request.clear_body();
+				if (queueIndex == 0)
+				{
+					++m_mutationSlidingWindow.m_sequenceUnacknowledged;
+				}
 			}
-			const SMutationSlidingWindow::SQueuedRequest& queuedReq = m_mutationSlidingWindow.m_queue.at(queueIndex);
-			if (!writer.Write(queuedReq.m_request))
-			{
-				break;
-			}
-			m_writeBucket.Add(1.0f);
+
 			++m_mutationSlidingWindow.m_sequenceUnsent;
-			++m_mutationSlidingWindow.m_sends;
+			CRY_ASSERT(m_mutationSlidingWindow.m_sequenceNext >= m_mutationSlidingWindow.m_sequenceUnsent);
+			CRY_ASSERT(m_mutationSlidingWindow.m_sequenceUnsent >= m_mutationSlidingWindow.m_sequenceUnacknowledged);
+			if (unsentCount > 1 && m_pStream)
+			{
+				m_pStream->Awake();
+			}
 		}
 	};
 	desc.onMessage = [this](
@@ -621,97 +587,120 @@ void CEntityGraphService::InitEntityGraphStream()
 			sc::internal::services::entitygraph::v1::EntityMutationStreamResponse,
 			sc::internal::services::entitygraph::v1::EntityMutationStreamRequest>* pContext)
 	{
-		if (pContext == nullptr)
+		CIG_PROFILE_FUNCTION(PROFILE_NETWORK);
+		if (pContext == nullptr || !pContext->reply.has_body())
 		{
-			return;
+			CryFatalError("A EntityMutationStreamResponse must have a EntityMutationStreamResponseBody");
 		}
 
-		const CTimeValue now = gEnv->pTimer->GetAsyncTime();
-		CryAutoLock<CIGCriticalSection> lock(m_mutationSlidingWindow.m_lock);
-
-		for (const sc::internal::services::entitygraph::v1::MutationResult& result : pContext->reply.responses())
+		const sc::external::services::entitygraph::v1::EntityMutationStreamResponseBody& body = pContext->reply.body();
+		if (body.has_metrics())
 		{
-			const STraceId traceId;
-			const SRequestId reqId(traceId, result.id().c_str());
-			const bool bSuccess = result.status().code() == 0;
+			m_rateLimiter.ProcessOverloadControlMetrics(body.metrics());
+		}
 
-			while (!m_mutationSlidingWindow.m_queue.empty())
-			{
-				const SMutationSlidingWindow::SQueuedRequest& front = m_mutationSlidingWindow.m_queue.front();
-				if (front.m_requestId.m_mutationSequenceNumber > reqId.m_mutationSequenceNumber)
-				{
-					break;
-				}
-				if (front.m_requestId.m_mutationSequenceNumber == reqId.m_mutationSequenceNumber)
-				{
-					const float delaySec = static_cast<float>((now - front.m_asyncTimeAdded).GetSecondsAsDouble());
-					const float blend = CNetCVars::Get().net_entity_graph_write_speed_blend;
-					m_mutationSlidingWindow.m_delay = m_mutationSlidingWindow.m_delay * (1.0f - blend) + delaySec * blend;
-				}
-				m_mutationSlidingWindow.m_queue.pop_front();
-				++m_mutationSlidingWindow.m_sequenceUnacknowledged;
-			}
+		const STraceId traceId;
+		const SRequestId reqId(traceId, body.id().c_str());
+		const bool bAckSuccess = body.success() && body.status().code() == 0;
 
-			if (reqId.m_entityId != INVALID_ENTITYID)
+		ESeverity severity = body.success() ? static_cast<ESeverity>(7) : static_cast<ESeverity>(3);
+		const ESeverity suggestedSeverity = CigErrorClassification::GetSuggestedSeverity(body.status().code());
+		if (suggestedSeverity < severity)
+		{
+			severity = suggestedSeverity;
+		}
+		cigTrace(
+			severity,
+			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(109) },
+			"MutateEntityResponse",
+			"Mutate response for EntityId[$$] Success[$$] CommandId[$$] BodyRichError: $$",
+			STraceScope::GetTraceId(),
+			reqId.m_entityId,
+			cigTraceFld_boolean<cigTraceFldDef_Success>(body.success()),
+			cigTraceFld_text<cigTraceFldDef_CommandId>(body.id().c_str()),
+			body.status());
+
+		if (reqId.m_entityId != INVALID_ENTITYID)
+		{
+			CryAutoLock<CIGCriticalSection> lock(m_mutationSlidingWindow.m_lock);
+			if (reqId.m_mutationSequenceNumber < m_mutationSlidingWindow.m_sequenceUnsent)
 			{
+				const int32_t ackOffset = static_cast<int32_t>(
+					reqId.m_mutationSequenceNumber.GetValue() - m_mutationSlidingWindow.m_sequenceUnacknowledged.GetValue());
+				if (ackOffset >= 0)
 				{
-					CryAutoLock<CIGCriticalSection> trackedLock(m_inflightTrackedUpdatesLock);
-					const std::unordered_map<EntityId, SResendableRequest>::iterator it = m_inflightTrackedUpdates.find(reqId.m_entityId);
-					if (it != m_inflightTrackedUpdates.end() && it->second.m_requestId.m_mutationSequenceNumber == reqId.m_mutationSequenceNumber)
+					m_mutationSlidingWindow.m_queue.at(static_cast<size_t>(ackOffset)).m_request.clear_body();
+					CRY_ASSERT(!m_mutationSlidingWindow.m_queue[static_cast<size_t>(ackOffset)].m_request.has_body());
+
+					if (reqId.m_entityId != INVALID_ENTITYID)
 					{
-						m_inflightTrackedUpdates.erase(it);
+						CryAutoLock<CIGCriticalSection> ackLock(m_mutationAcknowledgmentQueueLock);
+						SQueuedMutationAcknowledgment ack;
+						ack.m_requestId = reqId;
+						ack.m_acknowledgeSuccess = bAckSuccess;
+						m_mutationAcknowledgmentQueue.push(ack);
+					}
+
+					while (m_mutationSlidingWindow.m_sequenceUnacknowledged < m_mutationSlidingWindow.m_sequenceUnsent)
+					{
+						if (m_mutationSlidingWindow.m_queue.front().m_request.has_body())
+						{
+							break;
+						}
+						m_mutationSlidingWindow.m_queue.pop_front();
+						++m_mutationSlidingWindow.m_sequenceUnacknowledged;
 					}
 				}
-
-				CryAutoLock<CIGCriticalSection> ackLock(m_mutationAcknowledgmentQueueLock);
-				SQueuedMutationAcknowledgment ack;
-				ack.m_requestId = reqId;
-				ack.m_acknowledgeSuccess = bSuccess;
-				m_mutationAcknowledgmentQueue.push(ack);
 			}
 		}
 	};
-	desc.onStart = [](
+	desc.onStart = [this](
 		SStreamResponseReaderWriterContext<
 			sc::internal::services::entitygraph::v1::EntityMutationStreamResponse,
-			sc::internal::services::entitygraph::v1::EntityMutationStreamRequest>*,
+			sc::internal::services::entitygraph::v1::EntityMutationStreamRequest>* pContext,
 		bool bStarted)
 	{
-		if (bStarted)
+		CIG_PROFILE_FUNCTION(PROFILE_NETWORK);
+		(void)bStarted;
+		ESeverity severity = CigErrorClassification::GetSuggestedSeverity(pContext->error.m_status.error_code());
+		if (static_cast<int>(severity) > 6)
 		{
-			cigTrace(
-				static_cast<ESeverity>(7),
-				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(109) },
-				"InitEntityGraphStream",
-				"EntityGraphMutate stream started",
-				STraceScope::GetTraceId());
+			severity = static_cast<ESeverity>(6);
 		}
-		else
+		cigTrace(
+			severity,
+			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113) },
+			"MutationStreamStart",
+			"Mutation Stream Starting: RichError=$$",
+			STraceScope::GetTraceId(),
+			pContext->error);
+
 		{
-			cigTrace(
-				static_cast<ESeverity>(4),
-				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(109) },
-				"InitEntityGraphStream",
-				"EntityGraphMutate stream failed to start",
-				STraceScope::GetTraceId());
+			CryAutoLock<CIGCriticalSection> lock(m_mutationSlidingWindow.m_lock);
+			CRY_ASSERT(m_mutationSlidingWindow.m_sequenceNext >= m_mutationSlidingWindow.m_sequenceUnsent);
+			CRY_ASSERT(m_mutationSlidingWindow.m_sequenceUnsent >= m_mutationSlidingWindow.m_sequenceUnacknowledged);
+			m_mutationSlidingWindow.m_sequenceUnsent = m_mutationSlidingWindow.m_sequenceUnacknowledged;
 		}
+		pContext->Awake();
 	};
-	desc.onClosed = [this](
+	desc.onClosed = [](
 		SStreamResponseReaderWriterContext<
 			sc::internal::services::entitygraph::v1::EntityMutationStreamResponse,
 			sc::internal::services::entitygraph::v1::EntityMutationStreamRequest>* pContext)
 	{
-		cigTrace(
-			static_cast<ESeverity>(4),
-			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(109) },
-			"InitEntityGraphStream",
-			"EntityGraphMutate stream closed",
-			STraceScope::GetTraceId());
-
-		if (pContext != nullptr && pContext == m_pStream.get())
+		CIG_PROFILE_FUNCTION(PROFILE_NETWORK);
+		ESeverity severity = CigErrorClassification::GetSuggestedSeverity(pContext->error.m_status.error_code());
+		if (static_cast<int>(severity) > 6)
 		{
-			m_pStream.reset();
+			severity = static_cast<ESeverity>(6);
 		}
+		cigTrace(
+			severity,
+			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113) },
+			"MutationStreamClosed",
+			"Mutation Stream Closed: RichError=$$",
+			STraceScope::GetTraceId(),
+			pContext->error);
 	};
 
 	m_pStream = m_client->CreateBidirectionalStream(
@@ -725,7 +714,7 @@ void CEntityGraphService::InitEntityGraphStream()
 
 void CEntityGraphService::RegisterSubscriptions()
 {
-	SPushMessageSubscription<sc::external::services::entitygraph::v1::AttachCommand> subscription;
+	SPushMessageSubscription<sc::external::common::command::v1::CommandResponseBody> subscription;
 	SPushSystemTopic topic;
 	topic.topic = "replication/commands/Attach/#";
 	topic.load_flags = 0;
@@ -733,21 +722,40 @@ void CEntityGraphService::RegisterSubscriptions()
 	subscription.scope = ePushSubscriptionScope_Shard;
 	subscription.onMessage = [this](
 		unsigned int,
-		const sc::external::services::entitygraph::v1::AttachCommand& attachCmd,
+		const sc::external::common::command::v1::CommandResponseBody& body,
 		const std::vector<SPushSystemNotificationTopic>&)
 	{
-		const EntityId entityId(attachCmd.child().entity_id());
-		const CSequenceNumber<uint32_t> entitySeq(static_cast<uint32_t>(attachCmd.child().entity_sequence_number()));
+		CIG_PROFILE_FUNCTION(PROFILE_NETWORK);
+		const SRequestId requestId(STraceScope::GetTraceId(), body.id().c_str());
+		cigTrace(
+			static_cast<ESeverity>(7),
+			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(109) },
+			"MutateEntityNotification",
+			"Received Push Notification for Entity[$$] CommandId[$$]",
+			STraceScope::GetTraceId(),
+			requestId.m_entityId,
+			cigTraceFld_text<cigTraceFldDef_CommandId>(body.id().c_str()));
 
-		CryAutoLock<CIGCriticalSection> lock(m_inflightTrackedUpdatesLock);
-		const std::unordered_map<EntityId, SResendableRequest>::iterator it = m_inflightTrackedUpdates.find(entityId);
-		if (it != m_inflightTrackedUpdates.end() && it->second.m_requestId.m_entitySequenceNumber == entitySeq)
+		if (body.status().code() == 0)
 		{
-			m_inflightTrackedUpdates.erase(it);
+			CryAutoLock<CIGCriticalSection> lock(m_inflightTrackedUpdatesLock);
+			const std::unordered_map<EntityId, SResendableRequest>::iterator it = m_inflightTrackedUpdates.find(requestId.m_entityId);
+			if (it != m_inflightTrackedUpdates.end() && it->second.m_requestId.m_entitySequenceNumber <= requestId.m_entitySequenceNumber)
+			{
+				cigTrace(
+					static_cast<ESeverity>(7),
+					{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(109) },
+					"MutateEntityNotificationRemoveTracked",
+					"Removing tracked update for successfully completed request. EntityId[$$] CommandId[$$]",
+					STraceScope::GetTraceId(),
+					requestId.m_entityId,
+					cigTraceFld_text<cigTraceFldDef_CommandId>(body.id().c_str()));
+				m_inflightTrackedUpdates.erase(it);
+			}
 		}
 	};
 
-	m_hierarchySubscription = gEnv->pCIGServices->GetExternal()->GetPushSystemSubscriptions()->Subscribe<sc::external::services::entitygraph::v1::AttachCommand>(subscription);
+	m_hierarchySubscription = gEnv->pCIGServices->GetExternal()->GetPushSystemSubscriptions()->Subscribe<sc::external::common::command::v1::CommandResponseBody>(subscription);
 }
 
 bool CEntityGraphService::MutateEntity(CigPODWeakPtr<CReplicatedEntityView> pRepEntView, uint16_t dirtyFlags, bool isResend)
@@ -1245,25 +1253,36 @@ void CEntityGraphService::AddToResendList(
 	CryAutoLock<CIGCriticalSection> lock(m_inflightTrackedUpdatesLock);
 
 	const std::unordered_map<EntityId, SResendableRequest>::iterator it = m_inflightTrackedUpdates.find(requestId.m_entityId);
-	if (it != m_inflightTrackedUpdates.end())
+	if (bQueueFull || it == m_inflightTrackedUpdates.end() || it->second.m_requestId.m_entitySequenceNumber < requestId.m_entitySequenceNumber)
 	{
-		if (bQueueFull)
+		bool bPushedTrace = false;
+		const STraceId zeroTrace;
+		if (std::memcmp(&requestId.m_traceId, &zeroTrace, sizeof(STraceId)) != 0)
 		{
-			it->second.m_dirtyFlags |= dirtyFlags;
-			return;
+			bPushedTrace = true;
+			STraceScope::Push(requestId.m_traceId);
 		}
 
-		it->second.m_requestId = requestId;
-		it->second.m_dirtyFlags |= dirtyFlags;
-		it->second.m_pRepEntView = pRepEntView;
-	}
-	else
-	{
+		cigTrace(
+			static_cast<ESeverity>(7),
+			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(109) },
+			"Track Hierarchy Update",
+			"Adding hierarchy update to inflight update tracking. EntityId[$$] Sequence[$$] CommandId[$$]",
+			STraceScope::GetTraceId(),
+			requestId.m_entityId,
+			cigTraceFld_ulong<cigTraceFldDef_SequenceId>(requestId.m_mutationSequenceNumber.GetValue()),
+			cigTraceFld_text<cigTraceFldDef_CommandId>(requestId.ToString().c_str()));
+
 		SResendableRequest resendReq;
 		resendReq.m_requestId = requestId;
 		resendReq.m_dirtyFlags = dirtyFlags;
 		resendReq.m_pRepEntView = pRepEntView;
-		m_inflightTrackedUpdates.emplace(requestId.m_entityId, resendReq);
+		m_inflightTrackedUpdates.insert_or_assign(requestId.m_entityId, resendReq);
+
+		if (bPushedTrace)
+		{
+			STraceScope::Pop();
+		}
 	}
 
 	QueueResendTimer(requestId);
@@ -1313,13 +1332,14 @@ void CEntityGraphService::QueueResendTimer(const SRequestId& requestId)
 				else
 				{
 					cigTrace(
-						static_cast<ESeverity>(6),
+						static_cast<ESeverity>(5),
 						{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(109) },
-						"Mutate Entity Timed Out Invalid View",
-						"Tracked mutate timed out with invalid entity view eid:$$ eseq:$$",
+						"Mutate Entity Expired Resend",
+						"Entity that is the subject of a tracked mutate has been removed before the mutate was comitted. Ignoring... eid:$$ eseq:$$ mseq:$$",
 						STraceScope::GetTraceId(),
 						cigTraceFld_entityId<cigTraceFldDef_EntityId>(it->second.m_requestId.m_entityId),
-						cigTraceFld_ulong<cigTraceFldDef_SequenceId>(it->second.m_requestId.m_entitySequenceNumber.GetValue()));
+						cigTraceFld_ulong<cigTraceFldDef_SequenceId>(it->second.m_requestId.m_entitySequenceNumber.GetValue()),
+						cigTraceFld_ulong<cigTraceFldDef_SequenceId>(it->second.m_requestId.m_mutationSequenceNumber.GetValue()));
 					m_inflightTrackedUpdates.erase(it);
 				}
 			}
@@ -1336,12 +1356,15 @@ void CEntityGraphService::AddHierarchyNotification(
 	sc::external::services::entitygraph::v1::NotificationBehavior* pNotificationBehavior,
 	EntityId entityId)
 {
-	sc::external::services::entitygraph::v1::NotifyDestination* pNotifyDest = pNotificationBehavior->mutable_destination();
-	pNotifyDest->clear_destination();
-
+	sc::external::common::command::v1::NotifyDestination* pNotifyDest = pNotificationBehavior->add_destinations();
 	sc::external::services::push::v1::PushDestination* pPushDest = pNotifyDest->mutable_push();
+
+	CryStackStringT<char, 512> addressStr;
+	addressStr.Format("address:service_id:%s", gEnv->pSystem->GetLocalSession());
+	*pPushDest->add_addresses() = addressStr.c_str();
+
 	CryStackStringT<char, 512> topicStr;
-	topicStr.Format("replication/commands/Attach/%llu", static_cast<unsigned long long>(entityId.m_value));
+	topicStr.Format("shard/%s/replication/commands/Attach/%llu", gEnv->GetShardId(), static_cast<unsigned long long>(entityId.m_value));
 	*pPushDest->add_topics() = topicStr.c_str();
 }
 
@@ -1390,13 +1413,42 @@ uint32_t CEntityGraphService::UpdateWrite(uint32_t maxMutations)
 	}
 
 	const uint32_t maxAllowedQueued = static_cast<uint32_t>(CNetCVars::Get().net_entity_graph_write_max_queued);
-	if (numUnsent >= maxAllowedQueued)
+	const uint32_t remainingQueueBudget = (numUnsent < maxAllowedQueued) ? (maxAllowedQueued - numUnsent) : 0u;
+	const uint32_t entitiesToSend = std::min(maxMutations, remainingQueueBudget);
+	const float estimatedQueueLatencySeconds = (targetRate > 0.0001f)
+		? (static_cast<float>(numUnsent) / targetRate)
+		: (static_cast<float>(numUnsent) * 1000.0f);
+
+	if (CNetCVars::Get().net_entity_graph_write_debug > 1)
 	{
-		return 0;
+		CryLogAlways(
+			"RateLimit: %f | SendRate: %f | EntitiesToSend: %u | DirtySize: %u | WriteQueueSize: %u | EstimatedQueueLatencySeconds: %f | ConsumerLag: %u",
+			targetRate,
+			achievedRate,
+			entitiesToSend,
+			maxMutations,
+			numUnsent,
+			estimatedQueueLatencySeconds,
+			m_rateLimiter.GetCachedConsumerLag());
 	}
 
-	const uint32_t remainingQueueBudget = maxAllowedQueued - numUnsent;
-	return std::min(maxMutations, remainingQueueBudget);
+	static cig_trace::details::SFrequencyContext perfFrequencyContext;
+	if (cig_trace::details::getFrequencyContext(perfFrequencyContext, CTimeValue::FromSeconds(15.0f)))
+	{
+		cigTrace(
+			static_cast<ESeverity>(5),
+			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(5) },
+			"EntityGraph Write Performance",
+			"RateLimit $$/s, SendRate $$/s, DirtySize $$, WriteQueueSize $$, EstimatedQueueLatencySeconds $$, ConsumerLag $$",
+			cigTraceFld_float<cigTraceFldDef_Float>(targetRate, "RateLimit"),
+			cigTraceFld_float<cigTraceFldDef_Float>(achievedRate, "SendRate"),
+			cigTraceFld_ulong<cigTraceFldDef_UInt>(maxMutations, "DirtySize"),
+			cigTraceFld_ulong<cigTraceFldDef_UInt>(numUnsent, "WriteQueueSize"),
+			cigTraceFld_float<cigTraceFldDef_Float>(estimatedQueueLatencySeconds, "EstimatedQueueLatencySeconds"),
+			cigTraceFld_ulong<cigTraceFldDef_UInt>(m_rateLimiter.GetCachedConsumerLag(), "ConsumerLag"));
+	}
+
+	return entitiesToSend;
 }
 
 void CEntityGraphService::RequestZoneHosts(
@@ -1528,33 +1580,63 @@ void CEntityGraphService::UpdateResponseQueues()
 		return;
 	}
 
-	const uint32_t maxParallelJobs = static_cast<uint32_t>(CNetCVars::Get().net_entity_graph_query_parallel_processing_queue_count);
-	const uint32_t kickMultiplier = static_cast<uint32_t>(CNetCVars::Get().net_entity_graph_query_parallel_processing_kick_multiplier);
-	const uint32_t targetJobs = std::max(1u, maxParallelJobs);
-
-	if (m_queryResponseQueue.m_runningJobStates.size() < targetJobs)
+	for (eastl::vector<SBackgroundWorkState>::iterator it = m_queryResponseQueue.m_runningJobStates.begin(); it != m_queryResponseQueue.m_runningJobStates.end();)
 	{
-		m_queryResponseQueue.m_runningJobStates.resize(targetJobs);
+		if (it->m_pWorkItem == nullptr || !gEnv->pJobManager->IsBackgroundJobRunning(it->m_pWorkItem, it->m_nSalt))
+		{
+			it = m_queryResponseQueue.m_runningJobStates.erase(it);
+		}
+		else
+		{
+			++it;
+		}
 	}
 
-	const uint32_t queuedNodes = m_queryResponseQueue.m_nodeCount.load(std::memory_order_relaxed);
-	const uint32_t jobsToKick = (kickMultiplier > 0 && queuedNodes > 0)
-		? std::min(targetJobs, 1u + queuedNodes / kickMultiplier)
-		: 1u;
-
-	for (uint32_t i = 0; i < jobsToKick; ++i)
+	const uint32_t maxQueryWorkers = static_cast<uint32_t>(CNetCVars::Get().net_entity_graph_query_parallel_processing_queue_count);
+	if (m_queryResponseQueue.m_runningJobStates.size() < maxQueryWorkers)
 	{
-		SBackgroundWorkState& jobState = m_queryResponseQueue.m_runningJobStates[i];
-		if (!jobState.IsRunning())
+		const size_t queueSize = m_queryResponseQueue.GetSize();
+		const uint32_t nodeCount = m_queryResponseQueue.m_nodeCount.load(std::memory_order_relaxed);
+		const uint32_t kickMultiplier = static_cast<uint32_t>(CNetCVars::Get().net_entity_graph_query_parallel_processing_kick_multiplier);
+		size_t workersToSpawn = (kickMultiplier > 0 && maxQueryWorkers > 0)
+			? static_cast<size_t>(nodeCount / (kickMultiplier * maxQueryWorkers))
+			: 0u;
+		if (queueSize < workersToSpawn)
 		{
-			gEnv->pJobManager->AddBackgroundJob(
-				[this]()
-				{
-					RunResponseQueueProcessor();
-				},
-				jobState,
-				"EntityGraphResponseProcessor");
+			workersToSpawn = queueSize;
 		}
+		if (workersToSpawn == 0u)
+		{
+			workersToSpawn = m_queryResponseQueue.m_runningJobStates.empty() ? 1u : 0u;
+		}
+		if (maxQueryWorkers - m_queryResponseQueue.m_runningJobStates.size() < workersToSpawn)
+		{
+			workersToSpawn = maxQueryWorkers - m_queryResponseQueue.m_runningJobStates.size();
+		}
+
+		for (size_t i = 0; i < workersToSpawn; ++i)
+		{
+			m_queryResponseQueue.m_runningJobStates.emplace_back();
+			SBackgroundJob job;
+			job.pWaitState = &m_queryResponseQueue.m_runningJobStates.back();
+			job.eSubSystem = static_cast<EProfiledSubsystem>(120);
+			job.sJobName = "EG Response Processor";
+			job.ePriority = static_cast<JobManager::EPriority>(3);
+			job.bRunAsBackgroundJob = true;
+			static SBackgroundJobRefillQueue* s_refillQueue = nullptr;
+			if (s_refillQueue == nullptr)
+			{
+				gEnv->pJobManager->RegisterRefillQueue(&s_refillQueue);
+			}
+			job.pFunctor.pRefillQueue = s_refillQueue;
+			job.pFunctor.pFunctor = [this]()
+			{
+				RunResponseQueueProcessor();
+			};
+			gEnv->pJobManager->SubmitBackgroundWork(&job);
+		}
+
+		CRY_ASSERT(m_queryResponseQueue.m_runningJobStates.size() <= maxQueryWorkers);
 	}
 }
 
@@ -1604,55 +1686,90 @@ void CEntityGraphService::ProcessQueryResponse(std::shared_ptr<SQueryResponse>&&
 	const sc::external::services::entitygraph::v1::QueryResults& results = pResponse->m_response.body().results();
 
 	const CTimeValue snapshotStart = gEnv->pTimer->GetAsyncTime();
-	for (int i = 0; i < results.snapshots_size(); ++i)
 	{
-		const sc::external::services::entitygraph::v1::EntitySnapshot& snapshot = results.snapshots(i);
-		CSerializedEntityLayout layout;
-		for (int v = 0; v < snapshot.variables_size(); ++v)
+		CIG_PROFILE_SCOPE("Process Variables");
+		CIG_PROFILE_TAG("Snapshot Count", results.snapshots_size());
+
+		for (int i = 0; i < results.snapshots_size(); ++i)
 		{
-			const sc::external::services::entitygraph::v1::EntityVariable& var = snapshot.variables(v);
-			const uint32_t varSize = static_cast<uint32_t>(var.data().size());
-			CSerializedEntityLayout::SVariable& variable = layout.AddVariable(
-				static_cast<uint32_t>(var.name_crc()),
-				static_cast<uint32_t>(var.type()),
-				0xFFFFu,
-				ESerializedVariableFilterFlags::eSVF_None,
-				varSize,
-				true);
-			if (varSize > 0)
+			const sc::external::services::entitygraph::v1::EntitySnapshot& snapshot = results.snapshots(i);
+			CSerializedEntityLayout layout;
+			for (int v = 0; v < snapshot.variables_size(); ++v)
 			{
-				std::memcpy(variable.m_buffer.data(), var.data().data(), varSize);
-				variable.m_cachedCrc = variable.m_buffer.get_crc32();
+				const sc::external::services::entitygraph::v1::EntityVariable& var = snapshot.variables(v);
+				const uint32_t varSize = static_cast<uint32_t>(var.data().size());
+				CSerializedEntityLayout::SVariable& variable = layout.AddVariable(
+					static_cast<uint32_t>(var.name_crc()),
+					static_cast<uint32_t>(var.type()),
+					0xFFFFu,
+					ESerializedVariableFilterFlags::eSVF_None,
+					varSize,
+					true);
+				if (varSize > 0)
+				{
+					std::memcpy(variable.m_buffer.data(), var.data().data(), varSize);
+					variable.m_cachedCrc = variable.m_buffer.get_crc32();
+				}
 			}
+			processor.m_processedSnapshots.emplace(EntityId(snapshot.entity_id()), std::move(layout));
 		}
-		processor.m_processedSnapshots.emplace(EntityId(snapshot.entity_id()), std::move(layout));
 	}
 	const CTimeValue snapshotDuration = gEnv->pTimer->GetAsyncTime() - snapshotStart;
 
 	SQueryMetadata metadata;
 
 	const CTimeValue nodeStart = gEnv->pTimer->GetAsyncTime();
-	for (int i = 0; i < results.nodes_size(); ++i)
 	{
-		processor.ProcessNode(
-			results.nodes(i),
-			pResponse->m_allocationBlock,
-			pResponse->m_params.m_queryRoot,
-			metadata);
+		CIG_PROFILE_SCOPE("Process Nodes");
+		CIG_PROFILE_TAG("Node Count", results.nodes_size());
+
+		for (int i = 0; i < results.nodes_size(); ++i)
+		{
+			processor.ProcessNode(
+				results.nodes(i),
+				pResponse->m_allocationBlock,
+				pResponse->m_params.m_queryRoot,
+				metadata);
+		}
 	}
 	const CTimeValue nodeDuration = gEnv->pTimer->GetAsyncTime() - nodeStart;
 
 	const CTimeValue edgeStart = gEnv->pTimer->GetAsyncTime();
 	bool bEdgesOk = true;
-	for (int i = 0; i < results.edges_size(); ++i)
 	{
-		if (!processor.ProcessEdge(results.edges(i), pResponse->m_pQueryContext))
+		CIG_PROFILE_SCOPE("Process Edges");
+		CIG_PROFILE_TAG("Edge Count", results.edges_size());
+
+		if (results.edges_size() == 0)
 		{
-			bEdgesOk = false;
-			break;
+			cigTrace(
+				static_cast<ESeverity>(3),
+				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113) },
+				"EG Query Result No Edges",
+				"No edges included in entity graph response, at least one edge is required to identify where in the herarchy the parent should attach. QueryRootId[$$]",
+				cigTraceFld_entityId<cigTraceFldDef_EntityId>(pResponse->m_params.m_queryRoot));
+		}
+
+		for (int i = 0; i < results.edges_size(); ++i)
+		{
+			if (!processor.ProcessEdge(results.edges(i), pResponse->m_pQueryContext))
+			{
+				bEdgesOk = false;
+				break;
+			}
 		}
 	}
 	const CTimeValue edgeDuration = gEnv->pTimer->GetAsyncTime() - edgeStart;
+
+	if (!processor.m_processedSnapshots.empty())
+	{
+		cigTrace(
+			static_cast<ESeverity>(3),
+			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113) },
+			"Extra Snapshot",
+			"Received snapshot for entity that is not included in the response. This should never happen, but the data should still be in a consistent state, continuing will skip this entity... UnusedSnapshots[$$]",
+			processor.m_processedSnapshots.size());
+	}
 	const CTimeValue totalDuration = gEnv->pTimer->GetAsyncTime() - totalStart;
 
 	m_stats.OnQueryProcessingComplete(
@@ -1681,30 +1798,44 @@ void CEntityGraphService::ProcessQueryResponse(std::shared_ptr<SQueryResponse>&&
 
 		std::shared_ptr<CFunctorQueue> pTargetQueue = pContext->m_pQueue;
 		CFunctorQueue& targetQueue = pTargetQueue ? *pTargetQueue : m_completeRequestQueue;
-		for (const CigPODWeakPtr<CReplicatedEntity>& pRoot : externalRoots)
 		{
-			if (!pRoot.IsValid())
+			CIG_PROFILE_SCOPE("Queue Streaming Groups");
+			CIG_PROFILE_TAG("Streaming Group Count", static_cast<int>(externalRoots.size()));
+
+			for (const CigPODWeakPtr<CReplicatedEntity>& pRoot : externalRoots)
 			{
-				continue;
-			}
-			targetQueue.Push([pContext, pRoot, metadata]() mutable
-			{
-				if (pContext->m_streamingGroupCallback)
+				if (!pRoot.IsValid())
 				{
-					pContext->m_streamingGroupCallback(pRoot, metadata);
+					continue;
 				}
-			});
+				targetQueue.Push([pContext, pRoot, metadata]() mutable
+				{
+					if (pContext->m_streamingGroupCallback)
+					{
+						pContext->m_streamingGroupCallback(pRoot, metadata);
+					}
+				});
+			}
 		}
 
-		for (const std::pair<EntityId, sc::external::services::entitygraph::v1::EntityNodeLabel>& recursePair : recurseOnIds)
 		{
-			if (recursePair.second == static_cast<sc::external::services::entitygraph::v1::EntityNodeLabel>(6))
+			CIG_PROFILE_SCOPE("Send Recursive Requests");
+			CIG_PROFILE_TAG("Streaming Group Count", static_cast<int>(recurseOnIds.size()));
+
+			for (const std::pair<EntityId, sc::external::services::entitygraph::v1::EntityNodeLabel>& recursePair : recurseOnIds)
 			{
-				SendZoneHostsQueryRequest(recursePair.first, false, pContext);
-			}
-			else if (recursePair.second == static_cast<sc::external::services::entitygraph::v1::EntityNodeLabel>(2))
-			{
-				SendStreamingGroupQueryRequest(recursePair.first, pContext);
+				if (recursePair.second == static_cast<sc::external::services::entitygraph::v1::EntityNodeLabel>(6))
+				{
+					SendZoneHostsQueryRequest(recursePair.first, false, pContext);
+				}
+				else if (recursePair.second == static_cast<sc::external::services::entitygraph::v1::EntityNodeLabel>(2))
+				{
+					SendStreamingGroupQueryRequest(recursePair.first, pContext);
+				}
+				else
+				{
+					CryFatalError("Unexpected recursion label");
+				}
 			}
 		}
 
@@ -1749,7 +1880,9 @@ void CEntityGraphService::ProcessQueryResponse(std::shared_ptr<SQueryResponse>&&
 void CEntityGraphService::FlushCompletedRequests()
 {
 	CIG_PROFILE_FUNCTION(PROFILE_NETWORK);
-	m_completeRequestQueue.Flush();
+	CTimeValue timeout;
+	timeout.SetSeconds(CNetCVars::Get().net_entity_graph_query_response_processing_max_seconds);
+	m_completeRequestQueue.FlushWithTimeout(timeout);
 }
 
 bool CEntityGraphService::HasActivationListener()
@@ -1759,22 +1892,20 @@ bool CEntityGraphService::HasActivationListener()
 
 void CEntityGraphService::ListenForActivation(CigFunction<void(EntityId, const SInventoryId&)>&& callback)
 {
-	SPushMessageSubscription<sc::external::services::entitygraph::v1::UnstowNotificationContext> subscription;
+	CIG_PROFILE_FUNCTION(PROFILE_NETWORK);
+	SPushMessageSubscription<sc::internal::services::entitygraph::v1::ActivationNotification> subscription;
 	SPushSystemTopic topic;
-	topic.topic = "replication/commands/Activate/#";
+	topic.topic = "entity_graph/commands/Activate/#";
 	topic.load_flags = 0;
 	subscription.topics.topics.push_back(topic);
 	subscription.scope = ePushSubscriptionScope_Shard;
 
-	std::shared_ptr<CigFunction<void(EntityId, const SInventoryId&)>> pSharedCallback =
-		std::make_shared<CigFunction<void(EntityId, const SInventoryId&)>>(std::move(callback));
-
-	subscription.onMessage = [pSharedCallback](
+	subscription.onMessage = [callback = std::move(callback)](
 		unsigned int,
-		const sc::external::services::entitygraph::v1::UnstowNotificationContext& unstowContext,
-		const std::vector<SPushSystemNotificationTopic>& topics)
+		const sc::internal::services::entitygraph::v1::ActivationNotification& activationNotification,
+		const std::vector<SPushSystemNotificationTopic>&)
 	{
-		if (topics.size() >= 2 && std::strcmp(topics[1].topic.c_str(), gEnv->GetShardId()) != 0)
+		if (std::strcmp(activationNotification.shard_id().c_str(), gEnv->GetShardId()) != 0)
 		{
 			cigTrace(
 				static_cast<ESeverity>(3),
@@ -1782,16 +1913,21 @@ void CEntityGraphService::ListenForActivation(CigFunction<void(EntityId, const S
 				"ListenForActivationWrongShard",
 				"Activation from another shard received. This should never happen! ExpectedShardId={$$} CurrentShardId={$$}",
 				STraceScope::GetTraceId(),
-				cigTraceFld_text<cigTraceFldDef_ShardId>(topics[1].topic.c_str()),
-				cigTraceFld_text<cigTraceFldDef_ShardId>(gEnv->GetShardId()));
+				cigTraceFld_text<cigTraceFldDef_ShardId>(gEnv->GetShardId()),
+				cigTraceFld_text<cigTraceFldDef_ShardId>(activationNotification.shard_id().c_str()));
 			return;
 		}
 
-		for (int i = 0; i < unstowContext.entities_size(); ++i)
+		SInventoryId inventoryId = SInventoryId::INVALID;
+		sc::external::services::entitygraph::v1::UnstowNotificationContext unstowContext;
+		if (activationNotification.has_context() && activationNotification.context().UnpackTo(&unstowContext))
 		{
-			const EntityId entityId(unstowContext.entities(i).entity_id());
-			const SInventoryId holderId = SInventoryId::FromString(unstowContext.holder_id().c_str());
+			inventoryId = SInventoryId::FromString(unstowContext.from_inventory_id().c_str());
+		}
 
+		for (uint64_t rawEntityId : activationNotification.entities())
+		{
+			const EntityId entityId(rawEntityId);
 			cigTrace(
 				static_cast<ESeverity>(7),
 				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(131), static_cast<ETraceTag>(185) },
@@ -1800,11 +1936,11 @@ void CEntityGraphService::ListenForActivation(CigFunction<void(EntityId, const S
 				STraceScope::GetTraceId(),
 				cigTraceFld_entityId<cigTraceFldDef_EntityId>(entityId));
 
-			(*pSharedCallback)(entityId, holderId);
+			callback(entityId, inventoryId);
 		}
 	};
 
-	m_unstowSubscription = gEnv->pCIGServices->GetExternal()->GetPushSystemSubscriptions()->Subscribe<sc::external::services::entitygraph::v1::UnstowNotificationContext>(subscription);
+	m_unstowSubscription = gEnv->pCIGServices->GetExternal()->GetPushSystemSubscriptions()->Subscribe<sc::internal::services::entitygraph::v1::ActivationNotification>(subscription);
 }
 
 void CEntityGraphService::StowBatchBegin(uint32_t batchId)
@@ -1832,7 +1968,7 @@ void CEntityGraphService::StowBatchBegin(uint32_t batchId)
 void CEntityGraphService::StowBatchBeginStow(uint32_t batchId)
 {
 	const std::unordered_map<uint32_t, SStowBuryBatch<SEntityGraphServiceRequest_Stow>>::iterator it = m_stowBatches.find(batchId);
-	CRY_ASSERT_MESSAGE(it != m_stowBatches.end(), "Invalid stow batch id %u", batchId);
+	CRY_ASSERT_MESSAGE(it != m_stowBatches.end(), "Stow batch %u is not found", batchId);
 
 	it->second.batch.m_requests.emplace_back();
 	it->second.currentRequest = &it->second.batch.m_requests.back();
@@ -1849,17 +1985,47 @@ void CEntityGraphService::StowBatchPrepare(
 	}
 
 	const std::unordered_map<uint32_t, SStowBuryBatch<SEntityGraphServiceRequest_Stow>>::iterator it = m_stowBatches.find(batchId);
-	CRY_ASSERT_MESSAGE(it != m_stowBatches.end(), "Invalid stow batch id %u", batchId);
-	CRY_ASSERT_MESSAGE(it->second.currentRequest != nullptr, "StowBatchPrepare called without active StowBatchBeginStow");
+	CRY_ASSERT_MESSAGE(it != m_stowBatches.end(), "Stow batch %u is not found", batchId);
+	if (it != m_stowBatches.end())
+	{
+		const uint32_t flags = pRepEntView->GetReplicatedEntity().IsValid() ? pRepEntView->GetReplicatedEntity()->GetFlags() : 0u;
+		cigTrace(
+			static_cast<ESeverity>(7),
+			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(166) },
+			"StowAggregatePrepare",
+			"Prepare Stow for Aggregate [$$]. Entity [$$]. className[$$] batchId[$$] flags[$$]",
+			STraceScope::GetTraceId(),
+			rootEntityId,
+			pRepEntView->GetEntityId(),
+			pRepEntView->GetEntityClassName(),
+			batchId,
+			cigTraceFld_ulong<cigTraceFldDef_UInt>("Flags", flags),
+			it->second.traceId);
 
-	sc::external::services::entitygraph::v1::StowCommand* pStowCmd =
-		it->second.currentRequest->m_preparedRequest.mutable_body()->mutable_stow();
-	sc::external::services::entitygraph::v1::StowCommand_Body* pStowBody =
-		pStowCmd->stow_size() != 0 ? pStowCmd->mutable_stow(0) : pStowCmd->add_stow();
-	SyncCommandForEntity(
-		pStowBody->add_syncs(),
-		CigPODWeakPtr<CReplicatedEntityView>(const_cast<CReplicatedEntityView*>(pRepEntView.Get())),
-		rootEntityId);
+		if (it->second.currentRequest != nullptr)
+		{
+			sc::external::services::entitygraph::v1::StowCommand* pStowCmd =
+				it->second.currentRequest->m_preparedRequest.mutable_body()->mutable_stow();
+			sc::external::services::entitygraph::v1::StowCommand_Body* pStowBody =
+				pStowCmd->stow_size() != 0 ? pStowCmd->mutable_stow(0) : pStowCmd->add_stow();
+			pStowBody->add_geids(pRepEntView->GetEntityId().m_value);
+			SyncCommandForEntity(
+				pStowBody->mutable_sync(),
+				CigPODWeakPtr<CReplicatedEntityView>(const_cast<CReplicatedEntityView*>(pRepEntView.Get())),
+				rootEntityId);
+		}
+		else
+		{
+			cigTrace(
+				static_cast<ESeverity>(3),
+				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(166) },
+				"Stow Batch Prepare No Request",
+				"StowBatchPrepare can only be called after StowBatchBeginStow. EntityId[$$] BatchId[$$]",
+				STraceScope::GetTraceId(),
+				rootEntityId,
+				batchId);
+		}
+	}
 }
 
 void CEntityGraphService::StowBatchEndStow(
@@ -1868,31 +2034,109 @@ void CEntityGraphService::StowBatchEndStow(
 	const SStowRequest& stowRequest)
 {
 	const std::unordered_map<uint32_t, SStowBuryBatch<SEntityGraphServiceRequest_Stow>>::iterator it = m_stowBatches.find(batchId);
-	CRY_ASSERT_MESSAGE(it != m_stowBatches.end(), "Invalid stow batch id %u", batchId);
-	CRY_ASSERT_MESSAGE(it->second.currentRequest != nullptr, "StowBatchEndStow called without active StowBatchBeginStow");
+	CRY_ASSERT_MESSAGE(it != m_stowBatches.end(), "Stow batch %u is not found", batchId);
+	if (it != m_stowBatches.end())
+	{
+		bool bPushedTrace = false;
+		const STraceId zeroTrace;
+		if (std::memcmp(&it->second.traceId, &zeroTrace, sizeof(STraceId)) != 0)
+		{
+			bPushedTrace = true;
+			STraceScope::Push(it->second.traceId);
+		}
 
-	SEntityGraphServiceRequest_Stow& stowEntry = *it->second.currentRequest;
-	stowEntry.m_rootEntityId = rootEntityId;
-	stowEntry.m_stowParams = stowRequest;
+		if (it->second.currentRequest == nullptr)
+		{
+			cigTrace(
+				static_cast<ESeverity>(3),
+				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(166) },
+				"Stow Batch End Stow No Request",
+				"StowBatchEndStow can only be called after StowBatchBeginStow. EntityId[$$] BatchId[$$]",
+				STraceScope::GetTraceId(),
+				rootEntityId,
+				batchId);
+		}
+		else
+		{
+			const SRequestId requestId(it->second.traceId, rootEntityId, CSequenceNumber<uint32_t>(0), CSequenceNumber<uint32_t>(0));
+			SEntityGraphServiceRequest_Stow& stowEntry = *it->second.currentRequest;
+			stowEntry.m_rootEntityId = rootEntityId;
 
-	it->second.currentRequest = nullptr;
+			sc::external::services::entitygraph::v1::StowRequestBody* pBody = stowEntry.m_preparedRequest.mutable_body();
+			pBody->set_from_shard_id(stowRequest.shardId.c_str());
+
+			sc::external::services::entitygraph::v1::TransMutationArguments* pArgs = pBody->mutable_arguments();
+			pArgs->set_id(requestId.ToString());
+			*pArgs->add_affected_inventories() = stowRequest.inventoryId.ToString().c_str();
+			pArgs->set_purpose(ConvertPurpose(stowRequest.purpose));
+
+			it->second.currentRequest = nullptr;
+
+			cigTrace(
+				static_cast<ESeverity>(7),
+				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(166) },
+				"Stow Batch End Stow",
+				"Added Stow for Aggregate $$. batchId[$$]",
+				STraceScope::GetTraceId(),
+				rootEntityId,
+				batchId);
+
+			if (!stowRequest.shardId.empty())
+			{
+				sc::external::services::push::v1::PushDestination* pPushDest =
+					pArgs->mutable_notifications()->add_destinations()->mutable_push();
+				*pPushDest->add_addresses() = "address:service_id:*";
+
+				cigTrace(
+					static_cast<ESeverity>(5),
+					{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113) },
+					"Cross Shard Stow Request",
+					"Add cross shard stow push notification. EntityId[$$] CommandId[$$]",
+					STraceScope::GetTraceId(),
+					requestId.m_entityId,
+					cigTraceFld_text<cigTraceFldDef_CommandId>(pArgs->id().c_str()));
+
+				CryStackStringT<char, 512> topic;
+				topic.Format("%s/cross-shard-stow", stowRequest.shardId.c_str());
+				*pPushDest->add_topics() = topic.c_str();
+			}
+
+			stowEntry.m_stowParams = stowRequest;
+		}
+
+		if (bPushedTrace)
+		{
+			STraceScope::Pop();
+		}
+	}
 }
 
 void CEntityGraphService::StowBatchEnd(uint32_t batchId)
 {
 	const std::unordered_map<uint32_t, SStowBuryBatch<SEntityGraphServiceRequest_Stow>>::iterator it = m_stowBatches.find(batchId);
-	CRY_ASSERT_MESSAGE(it != m_stowBatches.end(), "Invalid stow batch id %u", batchId);
+	CRY_ASSERT_MESSAGE(it != m_stowBatches.end(), "Stow batch %u is not found", batchId);
+	if (it != m_stowBatches.end())
+	{
+		STransmutationBatch<SEntityGraphServiceRequest_Batched<SEntityGraphServiceRequest_Stow>> batchEntry;
+		batchEntry.m_request = std::move(it->second.batch);
+		batchEntry.m_traceId = it->second.traceId;
+		m_completeStows.push_back(std::move(batchEntry));
 
-	_InterlockedExchangeAdd(
-		reinterpret_cast<volatile signed int*>(&m_egsStats.m_numPendingStows),
-		static_cast<int>(it->second.batch.m_requests.size()));
+		cigTrace(
+			static_cast<ESeverity>(5),
+			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(166) },
+			"StowAggregateEnd",
+			"Queued Stow for Aggregate. batchId[$$]",
+			STraceScope::GetTraceId(),
+			batchId,
+			it->second.traceId);
 
-	STransmutationBatch<SEntityGraphServiceRequest_Batched<SEntityGraphServiceRequest_Stow>> batchEntry;
-	batchEntry.m_request = std::move(it->second.batch);
-	batchEntry.m_traceId = it->second.traceId;
-	m_completeStows.push_back(std::move(batchEntry));
+		_InterlockedExchangeAdd(
+			reinterpret_cast<volatile signed int*>(&m_egsStats.m_numPendingStows),
+			static_cast<int>(it->second.batch.m_requests.size()));
 
-	m_stowBatches.erase(it);
+		m_stowBatches.erase(it);
+	}
 }
 
 void CEntityGraphService::Bury(
@@ -1906,21 +2150,41 @@ void CEntityGraphService::Bury(
 		return;
 	}
 
+	const STraceId traceId = STraceScope::GetTraceId();
+	const EntityId rootEntityId = pRootRepEnt->GetEntityId();
+
+	cigFld::ContentList entityList(static_cast<int>(entitiesToBury.size()));
+
 	SEntityGraphServiceRequest_Bury buryReq;
-	buryReq.m_traceId = STraceScope::GetTraceId();
-	buryReq.m_rootEntityId = pRootRepEnt->GetEntityId();
+	buryReq.m_traceId = traceId;
+	buryReq.m_rootEntityId = rootEntityId;
 
 	buryReq.m_entityIdsToBury.reserve(entitiesToBury.size());
 	for (const CigPODWeakPtr<const CReplicatedEntity>& pEntity : entitiesToBury)
 	{
 		if (pEntity.IsValid())
 		{
-			buryReq.m_entityIdsToBury.push_back(pEntity->GetEntityId());
+			const EntityId entId = pEntity->GetEntityId();
+			entityList.Add(cigTraceFld_entityId<cigTraceFldDef_EntityId>(entId));
+			buryReq.m_entityIdsToBury.push_back(entId);
 		}
 	}
 
-	_InterlockedIncrement(reinterpret_cast<volatile signed int*>(&m_egsStats.m_numPendingBuries));
 	m_completeBuries.push_back(std::move(buryReq));
+
+	cigTrace(
+		static_cast<ESeverity>(6),
+		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(166), static_cast<ETraceTag>(34), static_cast<ETraceTag>(111) },
+		"Bury Entities",
+		"Root entityId=$$, class=\"$$\", numListedEntities=$$",
+		STraceScope::GetTraceId(),
+		cigTraceFld_entityId<cigTraceFldDef_EntityId>(rootEntityId),
+		cigTraceFld_text<cigTraceFldDef_Name>(pRootRepEnt->GetName()),
+		static_cast<uint64_t>(entitiesToBury.size()),
+		traceId,
+		entityList);
+
+	_InterlockedIncrement(reinterpret_cast<volatile signed int*>(&m_egsStats.m_numPendingBuries));
 }
 
 void CEntityGraphService::PushStowCompleteNotification(
@@ -1928,99 +2192,180 @@ void CEntityGraphService::PushStowCompleteNotification(
 	const SStowRequest& stowRequest,
 	const CigError& status)
 {
-	sc::external::services::entitygraph::v1::StowCompleteNotification notification;
-	notification.set_entity_id(entityId.m_value);
-	notification.set_target_inventory_id(stowRequest.inventoryId.ToString().c_str());
-	notification.mutable_status()->set_code(status.m_status.error_code());
-	notification.mutable_status()->set_message(status.m_status.error_message());
+	if (stowRequest.serviceId.empty() || stowRequest.topic.empty())
+	{
+		return;
+	}
 
-	CryStackStringT<char, 512> topic;
-	topic.Format("replication/notifications/StowComplete/%llu", static_cast<unsigned long long>(entityId.m_value));
+	cigTrace(
+		static_cast<ESeverity>(5),
+		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(166) },
+		"Push Stow Complete Notification",
+		"Notifying Requestor of the completion of a stow request. EntityId=$$ Target=$$ ServiceId=$$",
+		STraceScope::GetTraceId(),
+		cigTraceFld_entityId<cigTraceFldDef_EntityId>(entityId),
+		cigTraceFld_text<cigTraceFldDef_Text>(stowRequest.topic.c_str()),
+		cigTraceFld_text<cigTraceFldDef_Text>(stowRequest.serviceId.c_str()),
+		status);
 
-	gEnv->pCIGServices->GetExternal()->GetPushSystem()->Push(
-		topic.c_str(),
-		notification,
-		ePushSubscriptionScope_Shard);
+	SPushMessageEnvelope envelope;
+	envelope.addresses.broadcastFlags = 0;
+	envelope.priority = 0;
+	envelope.scope = ePushSubscriptionScope_Shard;
+	envelope.addresses.services.push_back(stowRequest.serviceId);
+
+	SPushSystemTopic topic;
+	topic.topic = stowRequest.topic.c_str();
+	topic.load_flags = 0;
+	envelope.topics.topics.push_back(topic);
+
+	sc::external::common::command::v1::CommandResponseBody body;
+	body.set_id(stowRequest.commandId.c_str());
+
+	const CigRichError richError(status.m_status);
+	const google::rpc::Status* pGrpcStatus = richError.GetGrpcRichError();
+	if (pGrpcStatus != nullptr)
+	{
+		body.mutable_status()->CopyFrom(*pGrpcStatus);
+	}
+	else
+	{
+		CRY_ASSERT(pGrpcStatus);
+	}
+
+	std::function<void(bool, const CigError&)> cb;
+	gEnv->pCIGServices->GetInternal()->GetPushSystemPublisher()->Publish(body, envelope, cb);
 }
 
 void CEntityGraphService::ListenForCrossShardStows(CigFunction<void(EntityId)>&& callback)
 {
-	SPushMessageSubscription<sc::external::services::entitygraph::v1::CrossShardStowNotification> subscription;
+	SPushMessageSubscription<sc::external::common::command::v1::CommandResponseBody> subscription;
 	SPushSystemTopic topic;
-	topic.topic = "replication/commands/CrossShardStow/#";
+	CryStackStringT<char, 512> topicStr;
+	topicStr.Format("%s/cross-shard-stow", gEnv->GetShardId());
+	topic.topic = topicStr.c_str();
 	topic.load_flags = 0;
 	subscription.topics.topics.push_back(topic);
 	subscription.scope = ePushSubscriptionScope_Shard;
 
-	std::shared_ptr<CigFunction<void(EntityId)>> pSharedCallback =
-		std::make_shared<CigFunction<void(EntityId)>>(std::move(callback));
-
-	subscription.onMessage = [pSharedCallback](
+	subscription.onMessage = [this, callback = std::move(callback)](
 		unsigned int,
-		const sc::external::services::entitygraph::v1::CrossShardStowNotification& notification,
+		const sc::external::common::command::v1::CommandResponseBody& body,
 		const std::vector<SPushSystemNotificationTopic>&)
 	{
-		(*pSharedCallback)(EntityId(notification.entity_id()));
+		CIG_PROFILE_FUNCTION(PROFILE_NETWORK);
+		const SRequestId requestId(STraceScope::GetTraceId(), body.id().c_str());
+		CRY_ASSERT(requestId.m_entityId != INVALID_ENTITYID);
+		if (requestId.m_entityId != INVALID_ENTITYID)
+		{
+			cigTrace(
+				static_cast<ESeverity>(5),
+				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113) },
+				"Cross Shard Stow Notification",
+				"Received cross shard stow push notification. EntityId[$$] SequenceId[$$] CommandId[$$]",
+				STraceScope::GetTraceId(),
+				requestId.m_entityId,
+				cigTraceFld_text<cigTraceFldDef_CommandId>(body.id().c_str()));
+
+			const EntityId entId = requestId.m_entityId;
+			m_completeRequestQueue.Push([callback, entId]() mutable
+			{
+				callback(entId);
+			});
+		}
 	};
 
-	m_crossShardStowSubscription = gEnv->pCIGServices->GetExternal()->GetPushSystemSubscriptions()->Subscribe<sc::external::services::entitygraph::v1::CrossShardStowNotification>(subscription);
+	m_crossShardStowSubscription = gEnv->pCIGServices->GetExternal()->GetPushSystemSubscriptions()->Subscribe<sc::external::common::command::v1::CommandResponseBody>(subscription);
 }
 
 void CEntityGraphService::ListenForForeignStows(CigFixedSizeFunction<8, 0, void(const eastl::span<EntityId>&)>&& callback)
 {
-	SPushMessageSubscription<sc::external::services::entitygraph::v1::ForeignStowNotification> subscription;
+	SPushMessageSubscription<sc::game::shard_sup::v1::ForeignStow> subscription;
 	SPushSystemTopic topic;
-	topic.topic = "replication/commands/ForeignStow/#";
+	CryStackStringT<char, 512> topicStr;
+	topicStr.Format("%s/foreign-stow", gEnv->GetShardId());
+	topic.topic = topicStr.c_str();
 	topic.load_flags = 0;
 	subscription.topics.topics.push_back(topic);
 	subscription.scope = ePushSubscriptionScope_Shard;
 
-	std::shared_ptr<CigFixedSizeFunction<8, 0, void(const eastl::span<EntityId>&)>> pSharedCallback =
-		std::make_shared<CigFixedSizeFunction<8, 0, void(const eastl::span<EntityId>&)>>(std::move(callback));
-
-	subscription.onMessage = [pSharedCallback](
+	subscription.onMessage = [this, callback = std::move(callback)](
 		unsigned int,
-		const sc::external::services::entitygraph::v1::ForeignStowNotification& notification,
+		const sc::game::shard_sup::v1::ForeignStow& notification,
 		const std::vector<SPushSystemNotificationTopic>&)
 	{
+		CIG_PROFILE_FUNCTION(PROFILE_NETWORK);
 		eastl::vector<EntityId> entityIds;
 		entityIds.reserve(static_cast<size_t>(notification.entity_ids_size()));
+		cigFld::ContentList entityIdList(10);
 		for (int i = 0; i < notification.entity_ids_size(); ++i)
 		{
-			entityIds.push_back(EntityId(notification.entity_ids(i)));
+			const EntityId entId(notification.entity_ids(i));
+			entityIdList.Add(cigTraceFld_entityId<cigTraceFldDef_EntityId>(entId));
+			entityIds.push_back(entId);
 		}
-		(*pSharedCallback)(eastl::span<EntityId>(entityIds.data(), entityIds.size()));
+
+		cigTrace(
+			static_cast<ESeverity>(5),
+			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113) },
+			"Foreign Stow (Notification)",
+			"Received foreign stow push notification",
+			STraceScope::GetTraceId(),
+			entityIdList);
+
+		m_completeRequestQueue.Push([callback, entityIds = std::move(entityIds)]() mutable
+		{
+			callback(eastl::span<EntityId>(entityIds.data(), entityIds.size()));
+		});
 	};
 
-	m_foreignStowSubscription = gEnv->pCIGServices->GetExternal()->GetPushSystemSubscriptions()->Subscribe<sc::external::services::entitygraph::v1::ForeignStowNotification>(subscription);
+	m_foreignStowSubscription = gEnv->pCIGServices->GetExternal()->GetPushSystemSubscriptions()->Subscribe<sc::game::shard_sup::v1::ForeignStow>(subscription);
 }
 
 void CEntityGraphService::ListenForEntityOwnershipChanges(
 	CigFixedSizeFunction<8, 0, void(EntityId, const SReplicatedOwnership&)>&& callback)
 {
-	SPushMessageSubscription<sc::external::services::entitygraph::v1::OwnershipChangeNotification> subscription;
+	SPushMessageSubscription<sc::external::services::entitygraph::v1::EntitiesOwnershipUpdated> subscription;
 	SPushSystemTopic topic;
-	topic.topic = "replication/notifications/OwnershipChange/#";
+	topic.topic = "entity_graph/entities/EntitiesOwnershipUpdate";
 	topic.load_flags = 0;
 	subscription.topics.topics.push_back(topic);
 	subscription.scope = ePushSubscriptionScope_Shard;
 
-	std::shared_ptr<CigFixedSizeFunction<8, 0, void(EntityId, const SReplicatedOwnership&)>> pSharedCallback =
-		std::make_shared<CigFixedSizeFunction<8, 0, void(EntityId, const SReplicatedOwnership&)>>(std::move(callback));
-
-	subscription.onMessage = [pSharedCallback](
+	subscription.onMessage = [this, callback = std::move(callback)](
 		unsigned int,
-		const sc::external::services::entitygraph::v1::OwnershipChangeNotification& notification,
+		const sc::external::services::entitygraph::v1::EntitiesOwnershipUpdated& notification,
 		const std::vector<SPushSystemNotificationTopic>&)
 	{
-		SReplicatedOwnership ownership;
-		ownership.m_ownerId = EntityId(notification.owner_id());
-		ownership.m_lastStatusChangeTime = CTimeValue(static_cast<int64_t>(notification.ownership_timestamp()));
-		ownership.m_status = static_cast<EItemOwnershipStatus>(notification.ownership_status());
-		(*pSharedCallback)(EntityId(notification.entity_id()), ownership);
+		CIG_PROFILE_FUNCTION(PROFILE_NETWORK);
+		for (int i = 0; i < notification.updates_size(); ++i)
+		{
+			const sc::external::services::entitygraph::v1::EntityOwnershipUpdate& update = notification.updates(i);
+			const EntityId entId(update.entity_id());
+			SReplicatedOwnership ownership;
+			ownership.m_ownerId = EntityId(update.owner_id());
+			ownership.m_lastStatusChangeTime = CTimeValue(static_cast<int64_t>(update.ownership_timestamp().seconds()) * 10000000LL);
+			ownership.m_status = static_cast<EItemOwnershipStatus>(update.ownership_status());
+
+			m_completeRequestQueue.Push([callback, entId, ownership]() mutable
+			{
+				callback(entId, ownership);
+			});
+
+			cigTrace(
+				static_cast<ESeverity>(7),
+				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(93) },
+				"Entity Ownership Status Notification",
+				"Received entity ownership status change push notification. EntityId[$$] OwnerId[$$] Status[$$] Time[$$]",
+				STraceScope::GetTraceId(),
+				entId,
+				ownership.m_ownerId,
+				static_cast<uint32_t>(ownership.m_status),
+				static_cast<float>(ownership.m_lastStatusChangeTime.GetSeconds()));
+		}
 	};
 
-	m_entityOwnershipChangeSubscription = gEnv->pCIGServices->GetExternal()->GetPushSystemSubscriptions()->Subscribe<sc::external::services::entitygraph::v1::OwnershipChangeNotification>(subscription);
+	m_entityOwnershipChangeSubscription = gEnv->pCIGServices->GetExternal()->GetPushSystemSubscriptions()->Subscribe<sc::external::services::entitygraph::v1::EntitiesOwnershipUpdated>(subscription);
 }
 
 void CEntityGraphService::ProcessPendingStowsAndBuries()
@@ -2035,6 +2380,18 @@ void CEntityGraphService::ProcessPendingStowsAndBuries()
 		if (bPushedTrace)
 		{
 			STraceScope::Push(stowBatch.m_traceId);
+		}
+
+		for (const SEntityGraphServiceRequest_Stow& stowReq : stowBatch.m_request.m_requests)
+		{
+			const sc::external::services::entitygraph::v1::TransMutationArguments& args = stowReq.m_preparedRequest.body().arguments();
+			cigTrace(
+				static_cast<ESeverity>(7),
+				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113), static_cast<ETraceTag>(166) },
+				"StowAggregateSendAsyncRequest",
+				"Send Stow Batch to EG. CommandId[$$] Partition[$$]",
+				cigTraceFld_text<cigTraceFldDef_CommandId>(args.id().c_str()),
+				cigTraceFld_text<cigTraceFldDef_Partition>(args.partitioning_key().c_str()));
 		}
 
 		SendAsyncRequest(
@@ -2134,6 +2491,13 @@ void CEntityGraphService::SendAsyncRequest(TRequest&& entityGraphRequest, TPrepa
 	sc::internal::services::entitygraph::v1::StowRequest protoReq;
 	pRequestState->Generate(protoReq);
 	m_client->CreateRpc(protoReq, pPrepareFunc, std::move(desc));
+
+	cigTrace(
+		static_cast<ESeverity>(7),
+		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113) },
+		"EGS Rpc Send",
+		"Sending request. Type=$$",
+		cigTraceFld_text<cigTraceFldDef_Type>(TRequest::GetRequestName()));
 }
 
 template void CEntityGraphService::SendAsyncRequest<
@@ -2218,6 +2582,13 @@ void CEntityGraphService::SendAsyncStreamingRequest(TQuery&& entityGraphRequest,
 	sc::internal::services::entitygraph::v1::EntityQueryStreamRequest protoReq;
 	pQuery->Generate(protoReq);
 	m_client->CreateServerStream(protoReq, pPrepareFunc, std::move(desc));
+
+	cigTrace(
+		static_cast<ESeverity>(7),
+		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(50), static_cast<ETraceTag>(113) },
+		"EGS Stream Send",
+		"Sending request. Type=$$",
+		cigTraceFld_text<cigTraceFldDef_Type>(TQuery::GetRequestName()));
 }
 
 template void CEntityGraphService::SendAsyncStreamingRequest<

@@ -186,7 +186,7 @@ namespace cig
 
 				CIG_LOG_NOTICE(
 					"RMQ Retransmission Timeout",
-					"Dropped {} unreliable packets and queued {} reliable packets for resend after timeout of {} seconds - backlogBytes={} inflightBytes={} inflightPackets={} localHost={} remoteHost={} connection={{{}, {}}} session={} node_id={} playerGEID={}",
+					"Dropped $$ unreliable packets and queued $$ reliable packets for resend after timeout of $$ seconds - backlogBytes=$$ inflightBytes=$$ inflightPackets=$$ localHost=$$ remoteHost=$$ connection={$$, $$} session=$$ node_id=$$ playerGEID=$$",
 					numExpiredUnreliable,
 					numReliableQueuedForResend,
 					m_retransmitTimer.m_retransmissionDelaySeconds,
@@ -338,8 +338,8 @@ namespace cig
 				statsScope.m_tlsScope.m_addToDirty = true;
 			}
 
-			CIG_PROFILE_TAG("Packets Resent: ", numResent);
-			CIG_PROFILE_TAG("Pending Resends: ", static_cast<uint32_t>(m_pendingResends.size()));
+			CIG_PROFILE_TAG("Sent: ", numResent);
+			CIG_PROFILE_TAG("Queued: ", static_cast<uint32_t>(m_pendingResends.size()));
 			return numResent != 0;
 		}
 
@@ -541,8 +541,9 @@ namespace cig
 				statsScope.m_tlsScope.m_addToDirty = true;
 			}
 
-			CIG_PROFILE_TAG("Packets Sent: ", numSentTotal);
-			CIG_PROFILE_TAG("Unsent Left: ", static_cast<uint32_t>(m_unsentPackets.size()));
+			CIG_PROFILE_TAG("Reliable: ", numSentReliablePackets);
+			CIG_PROFILE_TAG("Unreliable: ", numSentUnreliablePackets);
+			CIG_PROFILE_TAG("Queued: ", static_cast<uint32_t>(m_unsentPackets.size()));
 			return numSentTotal != 0;
 		}
 

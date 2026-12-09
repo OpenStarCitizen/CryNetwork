@@ -6,7 +6,7 @@
 
 #include "CommonDefs.h"
 #include "Gateway/Packet.h"
-#include "Gateway/SequenceNumber.h"
+#include <Network/SequenceNumber.h>
 #include "Utils/MinMaxFilter.h"
 #include "Multithreading/CigCriticalSection.h"
 #include "Platform/CryTimeValue.h"

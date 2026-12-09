@@ -1769,7 +1769,7 @@ uint16_t CReplicationModel::ReadEntitySnapshotUpdate(IReplicationView* pSourceVi
 
 	if (!pRepEnt->IsLayoutFinal())
 	{
-		CRY_ASSERT_MESSAGE(false, "Snapshots cannot be read before the entity layout is final");
+		CRY_ASSERT_MESSAGE(false, "Snapshot updates cannot be read before the entity layout is final");
 		return 0;
 	}
 
@@ -3966,17 +3966,17 @@ EMeshReadyState CReplicationModel::IsMeshReadyForPlayer(EntityId playerEntityId)
 	CigPODWeakPtr<const CReplicatedEntity> pPlayerRepEnt = ExternalGetReplicatedEntity(playerEntityId);
 	if (!pPlayerRepEnt.IsValid())
 	{
-		return static_cast<EMeshReadyState>(0);
+		return EMeshReadyState::NoPlayer;
 	}
 
 	if (!m_pTerritoryManagerLegacy)
 	{
-		return static_cast<EMeshReadyState>(3);
+		return EMeshReadyState::Ready;
 	}
 
 	if (!m_pTerritoryManagerLegacy->m_config->isolate_solar_systems)
 	{
-		return static_cast<EMeshReadyState>(3);
+		return EMeshReadyState::Ready;
 	}
 
 	const EntityId solarSystemId = m_pTerritoryManagerLegacy->FindTerritorySolarSystem(pPlayerRepEnt->GetEntityId());
@@ -3986,13 +3986,13 @@ EMeshReadyState CReplicationModel::IsMeshReadyForPlayer(EntityId playerEntityId)
 		{
 			if (!territoryGroup.m_wasEverAssigned)
 			{
-				return static_cast<EMeshReadyState>(1);
+				return EMeshReadyState::NeverAssigned;
 			}
-			return !territoryGroup.m_pServerView.expired() ? static_cast<EMeshReadyState>(3) : static_cast<EMeshReadyState>(2);
+			return !territoryGroup.m_pServerView.expired() ? EMeshReadyState::Ready : EMeshReadyState::WaitingForServer;
 		}
 	}
 
-	return static_cast<EMeshReadyState>(1);
+	return EMeshReadyState::NeverAssigned;
 }
 
 CigOptionalErrorResult<SDisconnectionInfo> CReplicationModel::OnViewConnected(std::shared_ptr<IReplicationView> pSourceView)

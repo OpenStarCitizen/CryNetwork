@@ -118,7 +118,8 @@ void CReplicationViewAsyncSpawns::ClearAllState()
 		&& m_receivingBindBatches.m_waitAsyncSpawns.empty()
 		&& m_receivingBindBatches.m_deferPostSpawnSnapshot.empty()
 		&& m_receivingUnbindBatches.empty(),
-		"CReplicationViewAsyncSpawns::ClearAllState called with remaining bind/unbind batches");
+		"%s called while m_pReplicationModel is null but bind/unbind batch lists aren't empty",
+		__FUNCTION__);
 
 	CReplicationView::ClearAllState();
 }
@@ -261,22 +262,37 @@ bool CReplicationViewAsyncSpawns::Unbind(const std::vector<eastl::span<CigPODWea
 	{
 		for (const CigPODWeakPtr<const CReplicatedEntity>& pRepEnt : span)
 		{
-			CigPODWeakPtr<CReplicatedEntityView> pRepEntView = GetReplicatedEntityView(pRepEnt);
+			CigPODWeakPtr<CReplicatedEntityView> pRepEntView = pRepEnt.IsValid() ? GetReplicatedEntityView(pRepEnt->GetEntityId()) : CigPODWeakPtr<CReplicatedEntityView>();
+			CRY_ASSERT(static_cast<bool>(pRepEntView) == pRepEnt->TestBoundToView(GetConnectionId()));
+
 			if (pRepEntView.IsValid())
 			{
 				if (pRepEntView->IsHoldingTokens())
 				{
+					m_pReplicationModel->OnTokensAbandoned(this, pRepEnt);
 					m_repEntViewsHoldingTokens.erase(pRepEntView);
+					pRepEntView->ClearHoldingTokens();
 				}
 
 				std::shared_ptr<SBindBatchData> pBlockedBatch = pRepEntView->GetBlockedBindBatch().lock();
-				if (pBlockedBatch != nullptr && pBlockedBatch->m_numReplicatedEntitiesNotReady > 0)
-				{
-					--pBlockedBatch->m_numReplicatedEntitiesNotReady;
-					pRepEntView->SetBlockedBindBatch(std::weak_ptr<SBindBatchData>());
-				}
-
+				CReplicatedEntityStreamingMetrics::Get().OnReplicatedEntityUnbind(pRepEnt, GetRemoteHostType());
 				DestroyEntityView(pRepEntView);
+
+				if (pBlockedBatch != nullptr)
+				{
+					CRY_ASSERT(pBlockedBatch->m_numReplicatedEntitiesNotReady > 0);
+					--pBlockedBatch->m_numReplicatedEntitiesNotReady;
+
+					if (pBlockedBatch->m_state == SBindBatchData::eDeferPostSpawnSnapshot && pBlockedBatch->m_numReplicatedEntitiesNotReady == 0)
+					{
+						std::unordered_map<unsigned int, std::shared_ptr<SBindBatchData>>::iterator it = m_sendingBindBatches.m_deferPostSpawnSnapshot.find(pBlockedBatch->m_batchId);
+						CRY_ASSERT(it != m_sendingBindBatches.m_deferPostSpawnSnapshot.end());
+						pBlockedBatch->m_state = SBindBatchData::eSendPostSpawnSnapshot;
+						m_sendingBindBatches.m_sendPostSpawnSnapshot.push_back(std::move(it->second));
+						ScheduleWriteMessages();
+						m_sendingBindBatches.m_deferPostSpawnSnapshot.erase(it);
+					}
+				}
 			}
 		}
 	}
@@ -324,7 +340,81 @@ CigOptionalErrorResult<SDisconnectionInfo> CReplicationViewAsyncSpawns::SendPost
 	{
 		if (pRepEntView.IsValid())
 		{
+			const CigPODWeakPtr<const CReplicatedEntity> pRepEnt = pRepEntView->GetReplicatedEntity();
+			const char* streamType = pRepEntView->HasModifier(CReplicatedEntityView::EReplicatedEntityViewModifiers::IndependentBind)
+				? "Independent"
+				: ((pRepEnt.IsValid() && pRepEnt->HasFlags(ENTITY_FLAG_NOT_STREAMABLE)) ? "Unstreamable" : "Streamable");
+			const char* entityClass = pRepEnt.IsValid() ? pRepEnt->GetClass()->GetName() : "<No Replicated Entity>";
+			CryStackStringT<char, 512> nodeIdStr;
+			GetRemoteNetworkNodeId().guid.ToString(nodeIdStr);
+
+			CRY_ASSERT_MESSAGE(
+				pRepEntView->GetBlockedBindBatch().expired(),
+				"entity view should block the batch from sending post spawn snapshots - batchId=%u entityId=%llu entityClass=\"%s\" streamType=\"%s\" ViewName=\"%s\" connection={%u, %u} node_id=\"%s\" playerGEID=%llu",
+				pBatchData->m_batchId,
+				pRepEntView->GetEntityId().GetValue(),
+				entityClass,
+				streamType,
+				m_name.c_str(),
+				m_connectionId.GetIndex(),
+				m_connectionId.GetSalt(),
+				nodeIdStr.c_str(),
+				GetClientPlayerEntityId().GetValue());
+
+			CRY_ASSERT_MESSAGE(
+				!pRepEntView->IsEnabled(),
+				"entity view is already enabled - batchId=%u entityId=%llu entityClass=\"%s\" streamType=\"%s\" ViewName=\"%s\" connection={%u, %u} node_id=\"%s\" playerGEID=%llu",
+				pBatchData->m_batchId,
+				pRepEntView->GetEntityId().GetValue(),
+				entityClass,
+				streamType,
+				m_name.c_str(),
+				m_connectionId.GetIndex(),
+				m_connectionId.GetSalt(),
+				nodeIdStr.c_str(),
+				GetClientPlayerEntityId().GetValue());
+
+			CRY_ASSERT_MESSAGE(
+				!ShouldBlockBindBatch(*pRepEntView.Get()),
+				"entity view is not ready to send post spawn snapshot - batchId=%u entityId=%llu entityClass=\"%s\" streamType=\"%s\" ViewName=\"%s\" connection={%u, %u} node_id=\"%s\" playerGEID=%llu",
+				pBatchData->m_batchId,
+				pRepEntView->GetEntityId().GetValue(),
+				entityClass,
+				streamType,
+				m_name.c_str(),
+				m_connectionId.GetIndex(),
+				m_connectionId.GetSalt(),
+				nodeIdStr.c_str(),
+				GetClientPlayerEntityId().GetValue());
+
 			pRepEntView->SetBindState(CReplicatedEntityView::EBindState::Bound);
+
+			if (pRepEnt.IsValid() && pRepEnt->HasFlags(ENTITY_FLAG_PLAYER))
+			{
+				if (GetRemoteHostType() == EHostType::GameServer || GetClientPlayerEntityId() == pRepEnt->GetEntityId())
+				{
+					const CigPODWeakPtr<const CReplicatedEntity> pParentRepEnt = pRepEnt->GetParent();
+					const EntityId parentEntityId = pParentRepEnt.IsValid() ? pParentRepEnt->GetEntityId() : pRepEnt->GetParentId();
+
+					cigTrace(
+						static_cast<ESeverity>(5),
+						{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(52), static_cast<ETraceTag>(129), static_cast<ETraceTag>(151) },
+						"Send Post Spawn Snapshots Player",
+						"Send Post Spawn Snapshots enabled player in batch $$ ViewName=\"$$\" connection={$$, $$} node_id=$$ playerGEID=$$  entityId=$$, className=\"$$\", classCrc=$$, attachmentType=$$, flags=$$, parentEntityId=$$",
+						cigTraceFld_ulong<cigTraceFldDef_UInt>(pBatchData->m_batchId),
+						cigTraceFld_text<cigTraceFldDef_Name>(m_name.c_str()),
+						cigTraceFld_ulong<cigTraceFldDef_UInt>(m_connectionId.GetIndex()),
+						cigTraceFld_ulong<cigTraceFldDef_UInt>(m_connectionId.GetSalt()),
+						cigTraceFld_cryGuid<cigTraceFldDef_NetworkNodeId>(GetRemoteNetworkNodeId().guid),
+						cigTraceFld_entityId<cigTraceFldDef_PlayerId>(GetClientPlayerEntityId()),
+						cigTraceFld_entityId<cigTraceFldDef_EntityId>(pRepEnt->GetEntityId()),
+						cigTraceFld_text<cigTraceFldDef_Text>(pRepEnt->GetClass()->GetName()),
+						cigTraceFld_ulong<cigTraceFldDef_UInt>(pRepEnt->GetEntityClassCRC()),
+						cigTraceFld_ulong<cigTraceFldDef_UInt>(pRepEnt->GetParentAttachId()),
+						cigTraceFld_ulong<cigTraceFldDef_UInt>(pRepEnt->GetFlags(), "Flags"),
+						cigTraceFld_entityId<cigTraceFldDef_EntityId>(parentEntityId));
+				}
+			}
 		}
 	}
 
