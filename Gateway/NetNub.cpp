@@ -557,8 +557,8 @@ void CNetNub::GetProfilingStatistics(SNetworkProfilingStats& stats)
 	{
 		SNetChannelStats& channelStats = stats.m_channelStats.emplace_back();
 		entry.second->GetChannelStatistics(asyncTime, channelStats);
-		stats.m_generalChannelStats.m_totalBpsUp += channelStats.m_bitsPerSecondSent;
-		stats.m_generalChannelStats.m_totalBpsDown += channelStats.m_bitsPerSecondRecv;
+		stats.m_bandwidthStats.m_totalBitsPerSecondSent += channelStats.m_bitsPerSecondSent;
+		stats.m_bandwidthStats.m_totalBitsPerSecondRecv += channelStats.m_bitsPerSecondRecv;
 	}
 
 	stats.m_generalChannelStats.m_numChannelsConnecting = m_statistics.m_numClientsConnecting;

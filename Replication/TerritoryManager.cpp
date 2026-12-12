@@ -1,1300 +1,922 @@
 #include "StdAfx.h"
 #include "TerritoryManager.h"
 
-#include <cstring>
+#include <algorithm>
+#include <cstdio>
+#include <limits>
+#include <string>
+#include <unordered_set>
 #include <utility>
-#include <vector>
-
-#include <CryCore/Assert/CigAssert.h>
+#include <EASTL/vector.h>
+#include <CryNetwork/IShardSupervisorService.h>
 #include <CryNetwork/IUniverseHierarchyService.h>
+#include <CryNetwork/SuperGUID.h>
 #include <CrySystem/ICIGServices.h>
 #include <CrySystem/IConfigService.h>
 #include <CrySystem/IEtcdConfigAdmin.h>
-#include <CrySystem/IJobManager.h>
 #include <CrySystem/ISystem.h>
 #include <CrySystem/Pak/ICryPak.h>
-#include <CrySystem/Trace/CigTrace.h>
-#include <CryThreading/CryThread.h>
-#include <jansson.h>
-
-#include "NetCVars.h"
-#include "Network.h"
-#include "Replication/IReplicationView.h"
+#include "Replication/DGSManager.h"
 #include "Replication/ReplicatedEntity.h"
+#include "Replication/ReplicatedEntityClassRegistry.h"
 #include "Replication/ReplicationModel.h"
+#include "Replication/TerritoryConfig.h"
+#include "Replication/TerritoryGeneration.h"
 #include "Utils/FunctorQueue.h"
 
 STerritoryManagerConfig::STerritoryManagerConfig(StartupConfig::IConfigManager* pManager)
 	: StartupConfig::IConfig(pManager, "net_rl", "territories", "Territory Manager settings")
-	, default_config_file(this, "default_config_file", "star-services/territories/sta1-pyr1-nyx2.json")
+	, default_config_file(this, "default_config_file", "star-services/territories/modified-auto-gen-territories-P2L4.json")
 	, seed_configuration(this, "seed_configuration", true)
-	, fallback_territory_mode(this, "fallback_territory_mode", 0)
-	, enable_territory_usage_tracking(this, "enable_territory_usage_tracking", false)
-	, server_meshing_mode(this, "server_meshing_mode", 0)
+	, use_config_service_territories(this, "use_config_service_territories", true)
+	, use_config_file_territories(this, "use_config_file_territories", true)
+	, fallback_mode(this, "fallback_mode", 1)
+	, runtime_release_view_on_unused(this, "runtime_release_view_on_unused", true)
+	, default_release_view_on_unused(this, "default_release_view_on_unused", true)
+	, default_claim_reservation_bias(this, "default_claim_reservation_bias", 0.2f)
+	, default_claim_label(this, "default_claim_label", "")
+	, default_claim_overload_protection(this, "default_claim_overload_protection", 0)
+	, default_claim_require_fresh_dgs(this, "default_claim_require_fresh_dgs", false)
+	, runtime_territories_enabled(this, "runtime_territories_enabled", false)
+	, runtime_claim_reservation_bias(this, "runtime_claim_reservation_bias", 0.1f)
+	, runtime_claim_label(this, "runtime_claim_label", "")
+	, runtime_claim_overload_protection(this, "runtime_claim_overload_protection", 0)
+	, runtime_claim_require_fresh_dgs(this, "runtime_claim_require_fresh_dgs", false)
+	, auto_grid_enabled(this, "auto_grid_enabled", true)
+	, generation_claim_bias_entities_per_unit(this, "generation_claim_bias_entities_per_unit", 45000.0f)
+	, generation_claim_bias_max(this, "generation_claim_bias_max", 0.9f)
+	, auto_bias_target(this, "auto_bias_target", 0.1f)
+	, auto_max_join_distance(this, "auto_max_join_distance", 30000.0f)
+	, auto_grid_max_box_subdivisions(this, "auto_grid_max_box_subdivisions", 5)
+	, auto_grid_max_oct_subdivisions(this, "auto_grid_max_oct_subdivisions", 4)
 {
 }
 
 StartupConfig::SAutoRegisterConfig<STerritoryManagerConfig> g_AutoRegConfigSTerritoryManagerConfig;
 
+SDGSClaimParams STerritoryManagerConfig::ClaimDefaults(bool runtime) const
+{
+	SDGSClaimParams params;
+	params.label = runtime ? runtime_claim_label.m_value : default_claim_label.m_value;
+	params.SetReservation(runtime ? runtime_claim_reservation_bias.m_value : default_claim_reservation_bias.m_value);
+	const int protection = runtime ? runtime_claim_overload_protection.m_value : default_claim_overload_protection.m_value;
+	if (protection >= 0 && protection <= 2)
+	{
+		params.protection = static_cast<EDGSClaimOverloadProtection>(protection);
+	}
+	params.requireFreshDgs = runtime ? runtime_claim_require_fresh_dgs.m_value != 0 : default_claim_require_fresh_dgs.m_value != 0;
+	return params;
+}
+
+class CTerritoryCallbacks : public std::enable_shared_from_this<CTerritoryCallbacks>
+{
+public:
+	CTerritoryCallbacks(CFunctorQueue& queue, CTerritoryManager& owner) : m_queue(queue), m_owner(&owner) {}
+
+	template<typename TCallback>
+	void Push(TCallback&& callback)
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		if (m_owner)
+		{
+			m_queue.Push([state = shared_from_this(), work = std::move(callback)]() mutable
+			{
+				if (state->m_owner)
+				{
+					work(*state->m_owner);
+				}
+			});
+		}
+	}
+
+	void Detach()
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_owner = nullptr;
+	}
+
+private:
+	std::mutex m_mutex;
+	CFunctorQueue& m_queue;
+	CTerritoryManager* m_owner;
+};
+
 namespace
 {
-	struct SuperGUIDResolvedContext
-	{
-		eastl::vector<size_t> m_superGuidIndexes;
-		eastl::vector<IUniverseHierarchyService::SResolveSuperGUIDsResponse> m_resolvedSuperGuids;
-	};
-}
+	using Entity = CTerritoryManager::Entity;
+	using namespace cig::territory;
 
-CTerritoryManager::STerritory::STerritory(STerritory&& other) noexcept
-{
-	CRY_ASSERT(other.m_governingViewLock.m_eWriteLockOwner == LockOwner::NO_OWNER);
-	m_pGoverningView = std::move(other.m_pGoverningView);
-	m_name = std::move(other.m_name);
-	m_roots = std::move(other.m_roots);
-	m_territoryIndex = other.m_territoryIndex;
-	m_isInUse = other.m_isInUse;
-}
-
-CTerritoryManager::STerritory& CTerritoryManager::STerritory::operator=(STerritory&& other) noexcept
-{
-	if (this != &other)
+	const char* TerritoryLevel()
 	{
-		CRY_ASSERT(m_governingViewLock.m_eWriteLockOwner == LockOwner::NO_OWNER);
-		CRY_ASSERT(other.m_governingViewLock.m_eWriteLockOwner == LockOwner::NO_OWNER);
-		m_pGoverningView = std::move(other.m_pGoverningView);
-		m_name = std::move(other.m_name);
-		m_roots = std::move(other.m_roots);
-		m_territoryIndex = other.m_territoryIndex;
-		m_isInUse = other.m_isInUse;
-	}
-	return *this;
-}
-
-CTerritoryManager::CTerritoryManager(CReplicationModel* pModel, CFunctorQueue& modelFunctorQueue, CigFixedSizeFunction<8, 0, void(unsigned int)>&& onTerritoriesSetupFinished)
-	: m_config(&gEnv->pStartupConfig->GetConfig<STerritoryManagerConfig>())
-	, m_configListenerId(0)
-	, m_processingConfigReload(false)
-	, m_pModel(pModel)
-	, m_modelFunctorQueue(&modelFunctorQueue)
-	, m_onTerritoriesSetupFinished(std::move(onTerritoriesSetupFinished))
-	, m_meshingMode(static_cast<EMeshingMode>(m_config->server_meshing_mode.m_value))
-	, m_territoryMode(ETerritoryMode::ConfigurationFile)
-{
-	if (m_config->server_meshing_mode.m_value != 0)
-	{
-		CRY_ASSERT_MESSAGE(false, "QDSM and Fully Dynamic Meshing are currently partially implemented. Only use these modes when testing in Development builds. Changing the mode requires a Process restart.");
+		if (IShardSupervisorService* supervisor = gEnv->pCIGServices->GetInternal()->GetShardSupervisorService())
+		{
+			if (const char* name = supervisor->GetMapName())
+			{
+				return name;
+			}
+		}
+		ICVar* map = gEnv->pConsole ? gEnv->pConsole->GetCVar("sv_map") : nullptr;
+		return map ? map->GetString() : nullptr;
 	}
 
-	cigTrace(
-		static_cast<ESeverity>(5),
-		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-		"New TerritoryManager Enabled",
-		"Initializing the new territory manager in territory mode $$ server meshing mode $$",
-		cigTraceFld_int<cigTraceFldDef_Int>("territoryMode", static_cast<int>(m_territoryMode)),
-		cigTraceFld_int<cigTraceFldDef_Int>("serverMeshingMode", static_cast<int>(m_meshingMode)));
+	std::string AbsoluteSuperGUID(const char* text)
+	{
+		CSuperGUID guid;
+		guid.Construct(NET_ROOT_ENTITYID, text);
+		if (!guid.IsValid() || guid.GetRelativeToEntityId() != NET_ROOT_ENTITYID)
+		{
+			return {};
+		}
+		CryStringT<char> canonical;
+		guid.Destruct(canonical);
+		return canonical.c_str();
+	}
+
+	std::vector<char> ReadTerritoryFile(const char* path)
+	{
+		FILE* file = gEnv->pCryPak->FOpen(path, "rb", 0);
+		if (!file)
+		{
+			CryLogAlways("[Territories] Failed to open configuration file: %s", path);
+			return {};
+		}
+		gEnv->pCryPak->FSeek(file, 0, SEEK_END);
+		const size_t size = gEnv->pCryPak->FTell(file);
+		gEnv->pCryPak->FSeek(file, 0, SEEK_SET);
+		std::vector<char> buffer;
+		if (size > 0 && size < std::numeric_limits<int>::max())
+		{
+			buffer.resize(size + 1);
+			if (gEnv->pCryPak->FReadRaw(buffer.data(), 1u, size, file, __FUNCTION__) != size)
+			{
+				buffer.clear();
+			}
+		}
+		gEnv->pCryPak->FClose(file);
+		if (buffer.empty())
+		{
+			CryLogAlways("[Territories] Failed to read configuration file: %s", path);
+		}
+		return buffer;
+	}
+
+	bool SkipCandidate(Entity root)
+	{
+		return root->IsRemoving() || root->CheckModifiersAny(0x2000) || root->CheckFlagsAny(0x80008);
+	}
+
+	bool IsMovingGroup(Entity root)
+	{
+		return root->IsStreamingRoot() && !root->CheckFlagsAny(0x22000) &&
+			(!root->GetClass() || static_cast<uint32_t>(root->GetClass()->m_itemType) != 196);
+	}
+
+	uint64_t CountTerritoryEntities(Entity root)
+	{
+		uint64_t count = root->IsUnstreamable() ? 0 : 1;
+		root->ForEachChild([&count](Entity child)
+		{
+			if (!SkipCandidate(child) && !IsMovingGroup(child))
+			{
+				count += CountTerritoryEntities(child);
+			}
+		});
+		return count;
+	}
+
+	void CaptureTerritoryRoots(Entity root, ETerritoryMode mode, bool runtime, size_t parent, bool systemChild,
+		std::vector<STerritoryCandidate>& roots, std::vector<EntityId>& ids)
+	{
+		if (SkipCandidate(root) || IsMovingGroup(root) || (runtime && root->HasModifier(RuntimeTerritory)))
+		{
+			return;
+		}
+		const uint32_t type = root->GetEntityClassCRC();
+		const bool solar = type == 0x479C0D1Du;
+		const bool eligible = root->IsZoneHost() && root->IsReplicationRoot() && root->CheckFlagsAny(0x22000);
+		const bool host = eligible && AcceptHost(mode, solar, IsPlanetOrMoon(type, root->GetReplicatedTags()), systemChild);
+		const bool member = mode == ETerritoryMode::Auto && parent != SIZE_MAX && root->IsStreamingRoot() &&
+			root->IsReplicationRoot() && !root->IsUnstreamable() && type != 0x33CA0CD4u;
+		if (host || member)
+		{
+			const size_t index = roots.size();
+			STerritoryCandidate& candidate = roots.emplace_back();
+			candidate.name = root->GetName();
+			candidate.classCRC = type;
+			candidate.parent = parent;
+			candidate.gridHost = host;
+			candidate.radius = root->GetStreamingGroupRadius().Get();
+			const Vec3_tpl<double>& position = root->GetTransform().Get().t;
+			candidate.position = {position.x, position.y, position.z};
+			ids.push_back(root->GetEntityId());
+			if (!host || mode == ETerritoryMode::SolarSystems || (mode == ETerritoryMode::SystemChildUnstreamableZoneHosts && systemChild))
+			{
+				candidate.count = CountTerritoryEntities(root);
+				return;
+			}
+			parent = index;
+		}
+		if (parent != SIZE_MAX && !root->IsUnstreamable())
+		{
+			++roots[parent].count;
+		}
+		root->ForEachChild([&](Entity child)
+		{
+			CaptureTerritoryRoots(child, mode, runtime, parent, host && solar, roots, ids);
+		});
+	}
+}
+
+CTerritoryManager::CTerritoryManager(CReplicationModel* model, CFunctorQueue& queue)
+	: m_config(gEnv->pStartupConfig->GetConfig<STerritoryManagerConfig>())
+	, m_model(*model)
+	, m_callbacks(std::make_shared<CTerritoryCallbacks>(queue, *this))
+{
 }
 
 CTerritoryManager::~CTerritoryManager()
 {
-	if (m_configListenerId != 0)
+	m_callbacks->Detach();
+	if (m_listener != 0)
 	{
-		ICIGServicesExternal* pExternalServices = gEnv->pCIGServices->GetExternal();
-		if (IConfigService* pConfigService = pExternalServices->GetConfigService())
+		if (IConfigService* service = gEnv->pCIGServices->GetExternal()->GetConfigService())
 		{
-			pConfigService->RemoveConfigListener(m_configListenerId);
+			service->RemoveConfigListener(m_listener);
 		}
 	}
-
-	m_resolveEntityGEIDsFuture.Cancel();
-	m_resolveSuperGUIDsFuture.Cancel();
-
-	if (m_resolveSuperGUIDsWorkState.m_pWorkItem != nullptr)
-	{
-		gEnv->pJobManager->CancelBackgroundJob(m_resolveSuperGUIDsWorkState.m_pWorkItem, m_resolveSuperGUIDsWorkState.m_nSalt, "__cdecl CTerritoryManager::~CTerritoryManager(void)");
-	}
-
-	if (m_parseTerritoryConfigStringWorkState.m_pWorkItem != nullptr)
-	{
-		gEnv->pJobManager->CancelBackgroundJob(m_parseTerritoryConfigStringWorkState.m_pWorkItem, m_parseTerritoryConfigStringWorkState.m_nSalt, "__cdecl CTerritoryManager::~CTerritoryManager(void)");
-	}
+	m_resolveFuture.Cancel();
+	m_runtimeFuture.Cancel();
+	m_exportFuture.Cancel();
+	ClearTerritories();
 }
 
-uint16_t CTerritoryManager::FindTerritoryOfEntity(CigPODWeakPtr<const CReplicatedEntity> pRepEnt) const
+std::optional<CTerritoryManager::SPendingConfig> CTerritoryManager::Parse(const char* data, const char* source) const
 {
-	CigPODWeakPtr<const CReplicatedEntity> pCurrRoot = pRepEnt->GetReplicationRoot();
-	while (pCurrRoot.IsValid())
+	json_error_t error{};
+	cig::territory::Document document(json_loads(data, 0, &error), json_decref);
+	if (!document)
 	{
-		if (pCurrRoot->GetTerritoryIndex() != 0xFFFF)
-		{
-			return pCurrRoot->GetTerritoryIndex();
-		}
-
-		if (m_meshingMode == EMeshingMode::QuasiDynamic && (pCurrRoot->GetFlags() & 0x80000) != 0)
-		{
-			return 0xFFFF;
-		}
-
-		const CigPODWeakPtr<const CReplicatedEntity> pParent = pCurrRoot->GetParent();
-		if (pParent.IsValid())
-		{
-			pCurrRoot = pParent->GetReplicationRoot();
-		}
-		else
-		{
-			pCurrRoot = CigPODWeakPtr<const CReplicatedEntity>();
-		}
+		CryLogAlways("[Territories] Failed to parse configuration '%s' (line:%d): %s", source, error.line, error.text);
+		return std::nullopt;
 	}
-
-	cigTrace(
-		static_cast<ESeverity>(6),
-		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-		"Territory Not Found",
-		"Territory not found in the hierarchy of entity $$",
-		pRepEnt->GetEntityId());
-
-	return 0xFFFF;
+	std::optional<SPendingConfig> parsed = cig::territory::ParseTerritoryConfig(document.get(), TerritoryLevel(),
+		m_config.ClaimDefaults(false), m_config.default_release_view_on_unused.m_value != 0, AbsoluteSuperGUID);
+	if (!parsed)
+	{
+		CryLogAlways("[Territories] Invalid territory configuration for the current level: %s", source);
+	}
+	return parsed;
 }
 
-void CTerritoryManager::OnReplicationRootAdded(CigPODWeakPtr<const CReplicatedEntity> pRepEnt)
+void CTerritoryManager::SetupTerritories(Entity root)
 {
-	CRY_ASSERT(CryGetCurrentThreadId() == CNetwork::GetThreadId());
-	CRY_ASSERT(pRepEnt->IsReplicationRoot());
-
-	if (m_territoryMode == ETerritoryMode::ConfigurationFile)
+	++m_generation;
+	m_resolveFuture.Cancel();
+	m_runtimeFuture.Cancel();
+	bool seed = false;
+	if (m_config.use_config_service_territories.m_value)
 	{
-		cig::phmap_adapter::node_hash_map<EntityId, uint16_t, cig::hash<EntityId>, cig::equal_to<EntityId>, eastl::allocator>::iterator it = m_unresolvedStreamingGroups.find(pRepEnt->GetEntityId());
-		if (it != m_unresolvedStreamingGroups.end())
+		if (IConfigService* service = gEnv->pCIGServices->GetExternal()->GetConfigService())
 		{
-			const uint16_t territoryIndex = it->second;
-			if (territoryIndex < m_territories.size())
+			CigResult<SEtcdConfig, CigError> result = service->GetConfig("network", "territories");
+			if (!m_listener)
 			{
-				AddRootToTerritory(m_territories[territoryIndex], pRepEnt);
-				m_unresolvedStreamingGroups.erase(it);
-				cigTrace(
-					static_cast<ESeverity>(7),
-					{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-					"Resolved Streaming Group",
-					"Unresolved streaming group has been added as a territory root - entityId=$$ territoryIndex=$$",
-					cigTraceFld_entityId<cigTraceFldDef_EntityId>(pRepEnt->GetEntityId()),
-					cigTraceFld_ulong<cigTraceFldDef_UInt>("territoryIndex", static_cast<unsigned long>(territoryIndex)));
+				m_listener = service->AddConfigListener("network", "territories", true, [callbacks = m_callbacks](const SEtcdConfig& update)
+				{
+					callbacks->Push([value = update.value](CTerritoryManager& manager)
+					{
+						if (std::optional<SPendingConfig> config = manager.Parse(value.c_str(), "network/territories"))
+						{
+							manager.Resolve(std::move(*config));
+						}
+					});
+				});
+			}
+			if (result)
+			{
+				const SEtcdConfig& current = result.GetSuccess();
+				if (std::optional<SPendingConfig> config = Parse(current.value.c_str(), current.id.c_str()))
+				{
+					Resolve(std::move(*config));
+					return;
+				}
+			}
+			else
+			{
+				seed = m_config.seed_configuration.m_value && result.GetError().GetErrorCode() == grpc::StatusCode::NOT_FOUND;
 			}
 		}
 	}
-	else if (IsEntityValidTerritoryRoot(pRepEnt))
+	if (m_config.use_config_file_territories.m_value)
 	{
-		STerritory& territory = CreateTerritory();
-		AddRootToTerritory(territory, pRepEnt);
+		const char* path = m_config.default_config_file.m_value;
+		const std::vector<char> data = ReadTerritoryFile(path);
+		if (!data.empty())
+		{
+			if (std::optional<SPendingConfig> config = Parse(data.data(), path))
+			{
+				if (seed)
+				{
+					UpsertConfigToConfigService(CryStringT<char>(data.data()));
+				}
+				Resolve(std::move(*config));
+				return;
+			}
+		}
+	}
+	Generate(root);
+}
+
+void CTerritoryManager::UpsertConfigToConfigService(CryStringT<char>&& configStr)
+{
+	IEtcdConfigAdmin* admin = gEnv->pCIGServices->GetInternal()->GetConfigServiceAdmin();
+	if (!admin)
+	{
+		CryLogAlways("[Territories] Config service admin not available");
+		return;
+	}
+	SEtcdConfig config;
+	config.key = "network";
+	config.id = "territories";
+	config.value = std::move(configStr);
+	config.version = -1;
+	SConfigParams params{};
+	params.productName = gEnv->szProductName;
+	CFuture<CigResult<SEtcdConfigVersion, CigError>> future = admin->UpsertConfig(params, config);
+	CFutureHandle handle = future.OnResolved([](CigResult<SEtcdConfigVersion, CigError>&& result)
+	{
+		if (!result)
+		{
+			CryLogAlways("[Territories] Failed to seed configuration 'network/territories'");
+		}
+	});
+	handle.Wait(__FUNCTION__);
+}
+
+void CTerritoryManager::Resolve(SPendingConfig&& config)
+{
+	const uint64_t generation = ++m_generation;
+	m_resolveFuture.Cancel();
+	m_runtimeFuture.Cancel();
+	if (config.groups.empty())
+	{
+		PrepareRuntime(std::move(config), {});
+		return;
+	}
+	IUniverseHierarchyService* hierarchy = gEnv->pCIGServices->GetInternal()->GetUniverseHierarchyService();
+	if (!hierarchy)
+	{
+		CryLogAlways("[Territories] Universe hierarchy service not available");
+		if (!m_ready)
+		{
+			Generate(m_model.ExternalGetRootReplicatedEntity());
+		}
+		return;
+	}
+	eastl::vector<IUniverseHierarchyService::SResolveSuperGUIDsRequest> requests;
+	for (const cig::territory::SStreamingGroupData& group : config.groups)
+	{
+		CSuperGUID guid;
+		guid.Construct(NET_ROOT_ENTITYID, group.superGUID.c_str());
+		IUniverseHierarchyService::SResolveSuperGUIDsRequest request{};
+		request.relativeToEntityId = guid.GetRelativeToEntityId();
+		request.superGUID = guid.GetGuids();
+		request.bIncludeMetadata = false;
+		requests.push_back(std::move(request));
+	}
+	using Response = CigResult<eastl::vector<IUniverseHierarchyService::SResolveSuperGUIDsResponse>, CigError>;
+	CFuture<Response> future = hierarchy->ResolveSuperGUIDs(gEnv->GetShardId(), requests, false, 120);
+	m_resolveFuture = future.OnResolved([generation, callbacks = m_callbacks, pending = std::make_shared<SPendingConfig>(std::move(config))](Response&& result)
+	{
+		std::vector<EntityId> ids;
+		if (result && result.GetSuccess().size() == pending->groups.size())
+		{
+			ids.resize(pending->groups.size());
+			for (size_t i = 0; i < ids.size(); ++i)
+			{
+				const IUniverseHierarchyService::SResolveSuperGUIDsResponse& entry = result.GetSuccess()[i];
+				if (entry.remainingSuperGUID.empty())
+				{
+					ids[i] = entry.entityId;
+				}
+			}
+		}
+		callbacks->Push([generation, pending, ids = std::move(ids)](CTerritoryManager& manager) mutable
+		{
+			if (generation != manager.m_generation)
+			{
+				return;
+			}
+			if (ids.empty() || std::none_of(ids.begin(), ids.end(), [](EntityId id) { return id.IsValid(); }))
+			{
+				CryLogAlways("[Territories] Failed to resolve territory streaming groups");
+				if (!manager.m_ready)
+				{
+					manager.Generate(manager.m_model.ExternalGetRootReplicatedEntity());
+				}
+				return;
+			}
+			manager.PrepareRuntime(std::move(*pending), std::move(ids));
+		});
+	});
+}
+
+void CTerritoryManager::Generate(Entity root)
+{
+	const int mode = m_config.fallback_mode.m_value;
+	m_mode = mode >= 0 && mode <= 5 ? static_cast<ETerritoryMode>(mode) : ETerritoryMode::None;
+	std::vector<cig::territory::STerritoryCandidate> roots;
+	std::vector<EntityId> ids;
+	if (root.IsValid() && m_mode != ETerritoryMode::None && m_mode != ETerritoryMode::Runtime)
+	{
+		root->ForEachChild([&](Entity child)
+		{
+			CaptureTerritoryRoots(child, m_mode, m_config.runtime_territories_enabled.m_value != 0, SIZE_MAX, false, roots, ids);
+		});
+	}
+	const cig::territory::CTerritoryGenerator generator(roots, m_config.generation_claim_bias_entities_per_unit.m_value,
+		m_config.generation_claim_bias_max.m_value, m_config.auto_bias_target.m_value, m_config.auto_max_join_distance.m_value,
+		m_config.auto_grid_max_box_subdivisions.m_value, m_config.auto_grid_max_oct_subdivisions.m_value);
+	SPendingConfig config = generator.Generate(m_config.ClaimDefaults(false), m_config.default_release_view_on_unused.m_value != 0,
+		m_mode == ETerritoryMode::Auto, m_config.auto_grid_enabled.m_value != 0);
+	if (config.groups.size() != ids.size())
+	{
+		CryLogAlways("[Territories] Too many territories generated (limit is 65534)");
+		return;
+	}
+	PrepareRuntime(std::move(config), std::move(ids));
+}
+
+void CTerritoryManager::PrepareRuntime(SPendingConfig&& config, std::vector<EntityId>&& ids)
+{
+	if (!m_config.runtime_territories_enabled.m_value || m_runtimeRoots.empty())
+	{
+		Install(std::move(config), std::move(ids), {});
+		return;
+	}
+	std::unordered_set<uint64_t> listed;
+	for (EntityId id : ids)
+	{
+		if (id.IsValid())
+		{
+			listed.insert(id.GetValue());
+		}
+	}
+	eastl::vector<IUniverseHierarchyService::SResolveEntityGEIDsRequest> requests;
+	for (Entity root : m_runtimeRoots)
+	{
+		if (!root.IsValid() || root->IsRemoving() || !root->HasModifier(RuntimeTerritory) ||
+			!listed.insert(root->GetEntityId().GetValue()).second)
+		{
+			continue;
+		}
+		IUniverseHierarchyService::SResolveEntityGEIDsRequest request{};
+		request.entityId = root->GetEntityId();
+		request.relativeToEntityId = NET_ROOT_ENTITYID;
+		request.bIncludeMetadata = true;
+		requests.push_back(request);
+	}
+	IUniverseHierarchyService* hierarchy = gEnv->pCIGServices->GetInternal()->GetUniverseHierarchyService();
+	if (requests.empty() || !hierarchy)
+	{
+		Install(std::move(config), std::move(ids), {});
+		return;
+	}
+	using Response = CigResult<eastl::vector<IUniverseHierarchyService::SResolveEntityGEIDsResponse>, CigError>;
+	CFuture<Response> future = hierarchy->ResolveEntityGEIDs(gEnv->GetShardId(), requests, true, 120);
+	m_runtimeFuture = future.OnResolved([generation = m_generation, callbacks = m_callbacks,
+		pending = std::make_shared<SPendingConfig>(std::move(config)), ids = std::move(ids)](Response&& response) mutable
+	{
+		RuntimeMetadata metadata;
+		if (response)
+		{
+			for (const IUniverseHierarchyService::SResolveEntityGEIDsResponse& entry : response.GetSuccess())
+			{
+				if (entry.superGUID.empty())
+				{
+					continue;
+				}
+				const CSuperGUID guid(NET_ROOT_ENTITYID, entry.superGUID);
+				if (!guid.IsValid() || guid.GetRelativeToEntityId() != NET_ROOT_ENTITYID)
+				{
+					continue;
+				}
+				CryStringT<char> key;
+				guid.Destruct(key);
+				const char* name = entry.metadata.has_value() ? entry.metadata.value().name.c_str() : "";
+				metadata.emplace(entry.entityId.GetValue(), std::make_pair(std::string(key.c_str()), std::string(name)));
+			}
+		}
+		callbacks->Push([generation, pending, ids = std::move(ids), metadata = std::move(metadata)](CTerritoryManager& manager) mutable
+		{
+			if (generation == manager.m_generation)
+			{
+				manager.Install(std::move(*pending), std::move(ids), metadata);
+			}
+		});
+	});
+}
+
+void CTerritoryManager::ClearTerritories()
+{
+	m_ready = false;
+	for (STerritory& territory : m_active.territories)
+	{
+		m_model.GetDGSManager()->ReleaseClaim(*territory.claim);
+	}
+	for (const std::vector<Entity>* list : {&m_roots, &m_cachedRoots})
+	{
+		for (Entity root : *list)
+		{
+			if (root.IsValid())
+			{
+				CigPODWeakPtr<CReplicatedEntity>::const_pointer_cast(root)->SetTerritoryIndex(0xFFFF);
+			}
+		}
+	}
+	m_cachedRoots.clear();
+	m_roots.clear();
+	m_groupsById.clear();
+	m_groupIds.clear();
+	m_active = {};
+}
+
+void CTerritoryManager::Install(SPendingConfig&& config, std::vector<EntityId>&& ids, const RuntimeMetadata& metadata)
+{
+	ClearTerritories();
+	m_active = std::move(config);
+	for (STerritory& territory : m_active.territories)
+	{
+		m_model.GetDGSManager()->RegisterClaim(*territory.claim);
+	}
+	m_groupIds = std::move(ids);
+	m_roots.resize(m_groupIds.size());
+	for (size_t i = 0; i < m_groupIds.size(); ++i)
+	{
+		const EntityId id = m_groupIds[i];
+		if (!id.IsValid() || !m_groupsById.emplace(id.GetValue(), i).second)
+		{
+			continue;
+		}
+		Entity root = m_model.ExternalGetReplicatedEntity(id);
+		if (root.IsValid() && root->IsReplicationRoot())
+		{
+			BindRoot(root, i);
+		}
+	}
+	if (m_config.runtime_territories_enabled.m_value)
+	{
+		m_runtimeRoots.erase(std::remove_if(m_runtimeRoots.begin(), m_runtimeRoots.end(), [](Entity root)
+		{
+			return !root.IsValid() || root->IsRemoving() || !root->HasModifier(RuntimeTerritory);
+		}), m_runtimeRoots.end());
+		std::stable_sort(m_runtimeRoots.begin(), m_runtimeRoots.end(), [&metadata](Entity left, Entity right)
+		{
+			const RuntimeMetadata::const_iterator a = metadata.find(left->GetEntityId().GetValue());
+			const RuntimeMetadata::const_iterator b = metadata.find(right->GetEntityId().GetValue());
+			if (a == metadata.end() || b == metadata.end())
+			{
+				return a != metadata.end();
+			}
+			return a->second.first < b->second.first;
+		});
+		for (Entity root : m_runtimeRoots)
+		{
+			if (root->GetTerritoryIndex() == 0xFFFF)
+			{
+				const RuntimeMetadata::const_iterator found = metadata.find(root->GetEntityId().GetValue());
+				AppendRuntime(root, found == metadata.end() ? nullptr : &found->second);
+			}
+		}
+	}
+	m_ready = true;
+}
+
+void CTerritoryManager::BindRoot(Entity root, size_t index)
+{
+	const cig::territory::SStreamingGroupData& group = m_active.groups[index];
+	m_roots[index] = root;
+	CigPODWeakPtr<CReplicatedEntity>::const_pointer_cast(root)->SetTerritoryIndex(group.territoryIndex);
+	if (group.grid)
+	{
+		const uint32_t expected = group.grid->Box() ? 0x479C0D1Du : 0x985C9D56u;
+		STerritory& territory = m_active.territories[group.territoryIndex];
+		territory.gridHost = root->IsZoneHost() && root->GetEntityClassCRC() == expected ? index : SIZE_MAX;
+		if (territory.gridHost == SIZE_MAX)
+		{
+			CryLogAlways("[Territories] Invalid grid host for streaming group '%s'", group.name.c_str());
+		}
 	}
 }
 
-void CTerritoryManager::SetTerritoryInUse(uint16_t territoryIndex)
+uint16_t CTerritoryManager::OnReplicationRootAdded(Entity root)
 {
-	if (m_config->enable_territory_usage_tracking.m_value && territoryIndex < m_territories.size())
+	if (!root.IsValid() || !root->IsReplicationRoot() || root->GetTerritoryIndex() != 0xFFFF)
 	{
-		m_territories[territoryIndex].m_isInUse = true;
+		return 0xFFFF;
+	}
+	const bool runtime = m_config.runtime_territories_enabled.m_value && root->HasModifier(RuntimeTerritory);
+	if (runtime)
+	{
+		m_runtimeRoots.push_back(root);
+	}
+	const std::unordered_map<uint64_t, size_t>::const_iterator listed = m_groupsById.find(root->GetEntityId().GetValue());
+	if (listed != m_groupsById.end())
+	{
+		BindRoot(root, listed->second);
+		return root->GetTerritoryIndex();
+	}
+	return runtime && m_ready ? AppendRuntime(root, nullptr) : 0xFFFF;
+}
+
+uint16_t CTerritoryManager::AppendRuntime(Entity root, const std::pair<std::string, std::string>* metadata)
+{
+	if (m_active.territories.size() >= 0xFFFE)
+	{
+		CryLogAlways("[Territories] Cannot create runtime territory for '%s' (limit is 65534)", root->GetName());
+		return 0xFFFF;
+	}
+	const uint16_t index = static_cast<uint16_t>(m_active.territories.size());
+	const size_t groupIndex = m_active.groups.size();
+	STerritory& territory = m_active.territories.emplace_back();
+	char name[64];
+	std::snprintf(name, sizeof(name), "Runtime Territory %03u", static_cast<unsigned int>(index));
+	territory.name = metadata && !metadata->second.empty() ? metadata->second : name;
+	territory.groups.push_back(groupIndex);
+	territory.releaseViewOnUnused = m_config.runtime_release_view_on_unused.m_value != 0;
+	territory.explicitRelease = true;
+	territory.explicitLabel = true;
+	territory.explicitBias = true;
+	territory.explicitProtection = true;
+	territory.explicitFresh = true;
+	SDGSClaimParams params = m_config.ClaimDefaults(true);
+	if (metadata)
+	{
+		territory.entityCount = CountTerritoryEntities(root);
+		params.DeriveClaimBiasFromEntityCount(territory.entityCount, m_config.generation_claim_bias_entities_per_unit.m_value,
+			m_config.generation_claim_bias_max.m_value);
+	}
+	territory.claim = std::make_unique<CDGSClaim>(std::move(params), true);
+	cig::territory::SStreamingGroupData& group = m_active.groups.emplace_back();
+	group.territoryIndex = index;
+	group.name = root->GetName();
+	if (metadata)
+	{
+		group.superGUID = metadata->first;
+	}
+	m_groupIds.push_back(root->GetEntityId());
+	m_groupsById.emplace(root->GetEntityId().GetValue(), groupIndex);
+	m_roots.emplace_back();
+	BindRoot(root, groupIndex);
+	m_model.GetDGSManager()->RegisterClaim(*territory.claim);
+	return index;
+}
+
+uint16_t CTerritoryManager::FindTerritoryOfEntity(Entity entity) const
+{
+	if (!m_ready || !entity.IsValid())
+	{
+		return 0xFFFE;
+	}
+	bool authority = false;
+	for (Entity root = entity->GetReplicationRoot(); root.IsValid(); )
+	{
+		Entity parent = root->GetParent();
+		if (!parent.IsValid())
+		{
+			break;
+		}
+		authority = authority || root->IsAuthorityRoot();
+		uint16_t index = parent->GetTerritoryIndex();
+		if (authority && index != 0xFFFF)
+		{
+			if (index >= m_active.territories.size())
+			{
+				return 0xFFFE;
+			}
+			const size_t gridHost = m_active.territories[index].gridHost;
+			if (gridHost != SIZE_MAX && m_roots[gridHost].Get() == parent.Get())
+			{
+				index = m_active.groups[gridHost].grid->Resolve(root->GetTransform().Get().t, index);
+			}
+			if (root->CheckFlagsAny(0x22000) && root->GetTerritoryIndex() == 0xFFFF)
+			{
+				std::lock_guard<std::mutex> lock(m_cacheMutex);
+				if (root->GetTerritoryIndex() == 0xFFFF)
+				{
+					m_cachedRoots.push_back(root);
+					CigPODWeakPtr<CReplicatedEntity>::const_pointer_cast(root)->SetTerritoryIndex(index);
+				}
+			}
+			return index;
+		}
+		root = parent->GetReplicationRoot();
+	}
+	return 0xFFFE;
+}
+
+void CTerritoryManager::ResetUsage()
+{
+	for (STerritory& territory : m_active.territories)
+	{
+		territory.claim->ResetUsage();
 	}
 }
 
 void CTerritoryManager::ResetUnusedGoverningViews()
 {
-	if (!m_config->enable_territory_usage_tracking.m_value)
+	for (STerritory& territory : m_active.territories)
 	{
-		return;
-	}
-
-	CRY_ASSERT(CryGetCurrentThreadId() == CNetwork::GetThreadId());
-
-	for (STerritory& territory : m_territories)
-	{
-		if (!territory.m_isInUse)
+		if (territory.releaseViewOnUnused && !territory.claim->IsUsed())
 		{
-			CryAutoWriteLock<CIGRWLock, false> lock(territory.m_governingViewLock, true, __FUNCSIG__, true, "territory.m_governingViewLock");
-			if (!territory.m_pGoverningView.expired())
-			{
-				territory.m_pGoverningView.reset();
-				cigTrace(
-					static_cast<ESeverity>(5),
-					{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-					"Territory Governing View Reset",
-					"Territory #$$ name=\"$$\" has no bound replicated entities and the governing view has been reset",
-					cigTraceFld_ulong<cigTraceFldDef_UInt>("territoryIndex", static_cast<unsigned long>(territory.m_territoryIndex)),
-					cigTraceFld_text<cigTraceFldDef_Text>("territoryName", territory.m_name.c_str()));
-			}
+			m_model.GetDGSManager()->ReleaseClaim(*territory.claim);
 		}
 	}
 }
 
-std::weak_ptr<IReplicationView> CTerritoryManager::GetGoverningViewOfTerritory(uint16_t territoryIndex) const
+std::weak_ptr<IReplicationView> CTerritoryManager::RequestGoverningView(uint16_t index, const CCigBitSet<1024>* replicas)
 {
-	if (territoryIndex == 0xFFFF)
+	CDGSClaim& claim = *m_active.territories[index].claim;
+	claim.MarkUsed();
+	CDGSManager& manager = *m_model.GetDGSManager();
+	if (!claim.IsRequested())
 	{
-		return std::weak_ptr<IReplicationView>();
+		manager.RequestClaim(claim);
 	}
-
-	if (territoryIndex >= m_territories.size())
+	if (replicas && claim.GetParams().requireFreshDgs && claim.GetDGSIndex() == UINT16_MAX)
 	{
-		CRY_ASSERT_MESSAGE(false, "Territory index %u falls outside the allowed range [0, %llu)", static_cast<unsigned int>(territoryIndex), static_cast<unsigned long long>(m_territories.size()));
-		return std::weak_ptr<IReplicationView>();
+		manager.RecordReplicas(claim, *replicas);
 	}
-
-	const STerritory& territory = m_territories[territoryIndex];
-	const_cast<CIGRWLock&>(territory.m_governingViewLock).RLock(__FUNCSIG__, "territory.m_governingViewLock", true);
-	std::weak_ptr<IReplicationView> pViewWeak = territory.m_pGoverningView;
-	const_cast<CIGRWLock&>(territory.m_governingViewLock).RUnlock();
-	return pViewWeak;
+	return manager.GetClaimView(claim);
 }
 
-CTerritoryManager::SViewAssignmentResult CTerritoryManager::TrySetAndGetGoverningViewOfTerritory(uint16_t territoryIndex, std::weak_ptr<IReplicationView> pGoverningViewWeak)
+std::weak_ptr<IReplicationView> CTerritoryManager::GetGoverningViewOfTerritory(uint16_t index) const
 {
-	if (territoryIndex >= m_territories.size())
+	if (index >= m_active.territories.size())
 	{
-		CRY_ASSERT_MESSAGE(false, "Territory index %u falls outside the allowed range [0, %llu)", static_cast<unsigned int>(territoryIndex), static_cast<unsigned long long>(m_territories.size()));
-		return SViewAssignmentResult{ std::weak_ptr<IReplicationView>(), false };
+		return {};
 	}
-
-	STerritory& territory = m_territories[territoryIndex];
-	std::shared_ptr<IReplicationView> pGoverningView = pGoverningViewWeak.lock();
-	if (pGoverningView == nullptr)
-	{
-		CRY_ASSERT_MESSAGE(false, "Attempt made to assign territory #%u name=\"%s\" a null governing view, assignment has been rejected", static_cast<unsigned int>(territoryIndex), territory.m_name.c_str());
-		territory.m_governingViewLock.RLock(__FUNCSIG__, "territory.m_governingViewLock", true);
-		std::weak_ptr<IReplicationView> pCurrentView = territory.m_pGoverningView;
-		territory.m_governingViewLock.RUnlock();
-		return SViewAssignmentResult{ std::move(pCurrentView), false };
-	}
-
-	CryAutoWriteLock<CIGRWLock, false> lock(territory.m_governingViewLock, true, __FUNCSIG__, true, "territory.m_governingViewLock");
-	if (!territory.m_pGoverningView.expired())
-	{
-		return SViewAssignmentResult{ territory.m_pGoverningView, false };
-	}
-
-	territory.m_pGoverningView = pGoverningViewWeak;
-
-	const SConnectionId& connectionId = pGoverningView->GetConnectionId();
-	cigTrace(
-		static_cast<ESeverity>(5),
-		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-		"Territory Assigned Governing View",
-		"Territory #$$ name=\"$$\" has been assigned a governing view connection={$$, $$} processName=$$ remoteNetworkNodeId=$$",
-		cigTraceFld_ulong<cigTraceFldDef_UInt>("territoryIndex", static_cast<unsigned long>(territory.m_territoryIndex)),
-		cigTraceFld_text<cigTraceFldDef_Text>("territoryName", territory.m_name.c_str()),
-		cigTraceFld_ulong<cigTraceFldDef_UInt>("connectionId", connectionId.GetIndex()),
-		cigTraceFld_ulong<cigTraceFldDef_UInt>("connectionSalt", connectionId.GetSalt()),
-		cigTraceFld_text<cigTraceFldDef_Text>("processName", pGoverningView->GetProcessName()),
-		cigTraceFld_text<cigTraceFldDef_Text>("remoteNetworkNodeId", pGoverningView->GetRemoteNetworkNodeId().ToString().c_str()));
-
-	return SViewAssignmentResult{ pGoverningViewWeak, true };
+	return m_model.GetDGSManager()->GetClaimView(*m_active.territories[index].claim);
 }
 
-CTerritoryManager::SViewAssignmentResult CTerritoryManager::TrySetAndGetGoverningViewOfTerritory(uint16_t territoryIndex, CigFixedSizeFunction<8, 0, std::weak_ptr<IReplicationView>()>& getGoverningViewFn)
+void CTerritoryManager::NetDumpTerritory(uint16_t index) const
 {
-	if (territoryIndex >= m_territories.size())
+	const STerritory& territory = m_active.territories[index];
+	CryLogAlways("[Territories] Territory '%s' (index:%u, groups:%zu, reserved bias:%.4f, DGS:%u)", territory.name.c_str(),
+		static_cast<unsigned int>(index), territory.groups.size(), territory.claim->GetParams().reservedBias,
+		static_cast<unsigned int>(territory.claim->GetDGSIndex()));
+	for (size_t group : territory.groups)
 	{
-		CRY_ASSERT_MESSAGE(false, "Territory index %u falls outside the allowed range [0, %llu)", static_cast<unsigned int>(territoryIndex), static_cast<unsigned long long>(m_territories.size()));
-		return SViewAssignmentResult{ std::weak_ptr<IReplicationView>(), false };
-	}
-
-	STerritory& territory = m_territories[territoryIndex];
-	CryAutoWriteLock<CIGRWLock, false> lock(territory.m_governingViewLock, true, __FUNCSIG__, true, "territory.m_governingViewLock");
-	if (!territory.m_pGoverningView.expired())
-	{
-		return SViewAssignmentResult{ territory.m_pGoverningView, false };
-	}
-
-	std::weak_ptr<IReplicationView> pGoverningViewWeak = getGoverningViewFn();
-	std::shared_ptr<IReplicationView> pGoverningView = pGoverningViewWeak.lock();
-	if (pGoverningView == nullptr)
-	{
-		cigTrace(
-			static_cast<ESeverity>(4),
-			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-			"Territory Governing View Assignment Failed",
-			"Attempt made to assign territory #$$ name=\"$$\" but no there is no available governing view, assignment has been rejected",
-			cigTraceFld_ulong<cigTraceFldDef_UInt>("territoryIndex", static_cast<unsigned long>(territoryIndex)),
-			cigTraceFld_text<cigTraceFldDef_Text>("territoryName", territory.m_name.c_str()));
-		return SViewAssignmentResult{ territory.m_pGoverningView, false };
-	}
-
-	territory.m_pGoverningView = pGoverningViewWeak;
-
-	const SConnectionId& connectionId = pGoverningView->GetConnectionId();
-	cigTrace(
-		static_cast<ESeverity>(5),
-		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-		"Territory Assigned Governing View",
-		"Territory #$$ name=\"$$\" has been assigned a governing view connection={$$, $$} processName=$$ remoteNetworkNodeId=$$",
-		cigTraceFld_ulong<cigTraceFldDef_UInt>("territoryIndex", static_cast<unsigned long>(territory.m_territoryIndex)),
-		cigTraceFld_text<cigTraceFldDef_Text>("territoryName", territory.m_name.c_str()),
-		cigTraceFld_ulong<cigTraceFldDef_UInt>("connectionId", connectionId.GetIndex()),
-		cigTraceFld_ulong<cigTraceFldDef_UInt>("connectionSalt", connectionId.GetSalt()),
-		cigTraceFld_text<cigTraceFldDef_Text>("processName", pGoverningView->GetProcessName()),
-		cigTraceFld_text<cigTraceFldDef_Text>("remoteNetworkNodeId", pGoverningView->GetRemoteNetworkNodeId().ToString().c_str()));
-
-	return SViewAssignmentResult{ pGoverningViewWeak, true };
-}
-
-void CTerritoryManager::OnReplicationViewDisconnected(std::weak_ptr<IReplicationView> pGoverningViewWeak)
-{
-	std::shared_ptr<IReplicationView> pDisconnectedView = pGoverningViewWeak.lock();
-	if (pDisconnectedView == nullptr)
-	{
-		return;
-	}
-
-	for (STerritory& territory : m_territories)
-	{
-		CryAutoWriteLock<CIGRWLock, false> lock(territory.m_governingViewLock, true, __FUNCSIG__, true, "territory.m_governingViewLock");
-		std::shared_ptr<IReplicationView> pCurrentView = territory.m_pGoverningView.lock();
-		if (pCurrentView == pDisconnectedView)
-		{
-			cigTrace(
-				static_cast<ESeverity>(5),
-				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-				"Territory Governing View Disconnected",
-				"Governing view of territory #$$ name=\"$$\" has disconnected",
-				cigTraceFld_ulong<cigTraceFldDef_UInt>("territoryIndex", static_cast<unsigned long>(territory.m_territoryIndex)),
-				cigTraceFld_text<cigTraceFldDef_Text>("territoryName", territory.m_name.c_str()));
-
-			territory.m_pGoverningView.reset();
-		}
+		CryLogAlways("[Territories] Streaming group '%s' (SuperGUID:'%s')", m_active.groups[group].name.c_str(), m_active.groups[group].superGUID.c_str());
 	}
 }
 
-CTerritoryManager::STerritory& CTerritoryManager::CreateTerritory()
+void CTerritoryManager::NetDumpTerritories() const
 {
-	STerritory& territory = m_territories.emplace_back();
-	territory.m_territoryIndex = static_cast<uint16_t>(m_territories.size() - 1);
-	return territory;
+	for (uint16_t i = 0; i < m_active.territories.size(); ++i)
+	{
+		NetDumpTerritory(i);
+	}
 }
 
-void CTerritoryManager::AddRootToTerritory(STerritory& territory, CigPODWeakPtr<const CReplicatedEntity> pRepEnt)
+void CTerritoryManager::NetDumpCurrentTerritory(Entity entity) const
 {
-	if (pRepEnt->GetTerritoryIndex() == 0xFFFF)
+	const uint16_t index = FindTerritoryOfEntity(entity);
+	if (index < m_active.territories.size())
 	{
-		territory.m_roots.push_back(pRepEnt);
-		CigPODWeakPtr<CReplicatedEntity>::const_pointer_cast(pRepEnt)->SetTerritoryIndex(territory.m_territoryIndex);
+		NetDumpTerritory(index);
 	}
 	else
 	{
-		cigTrace(
-			static_cast<ESeverity>(3),
-			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-			"Failed to Assign Entity to Territory",
-			"Failed to assign an entity as the root of a territory, the entity is already a territory root. There may be duplicate entries in the territories config territoryName=$$ entityId=$$",
-			cigTraceFld_text<cigTraceFldDef_Text>("territoryName", territory.m_name.c_str()),
-			pRepEnt->GetEntityId());
+		CryLogAlways("[Territories] No territory found for the current entity");
 	}
 }
 
-bool CTerritoryManager::IsEntityValidTerritoryRoot(CigPODWeakPtr<const CReplicatedEntity> pRepEnt) const
+void CTerritoryManager::NetDumpCurrentTerritoriesConfigurationToFile()
 {
-	if (!pRepEnt->IsReplicationRoot())
+	CTimeValue time;
+	gEnv->pSystem->GetITimer()->GetPosixLocal(time);
+	CryStackStringT<char, 512> filename;
+	filename.Format("territories_%u_%zu_%s.json", static_cast<unsigned int>(m_mode), m_active.territories.size(), time.Stringify().c_str());
+	std::vector<json_t*> groups;
+	cig::territory::Document snapshot = cig::territory::WriteTerritoryConfig(m_active, TerritoryLevel(), groups);
+	json_t* list = json_object_get(snapshot.get(), "Territories");
+	std::vector<std::vector<json_t*>> references(groups.size());
+	for (size_t i = 0; i < m_active.territories.size(); ++i)
 	{
-		return false;
-	}
-
-	if (!pRepEnt->HasFlags(ENTITY_FLAG_NOT_STREAMABLE))
-	{
-		return false;
-	}
-
-	if (!pRepEnt->IsZoneHost())
-	{
-		return false;
-	}
-
-	if (pRepEnt->GetEntityClassCRC() == 1201409309u)
-	{
-		return true;
-	}
-
-	if (m_territoryMode == ETerritoryMode::SystemChildUnstreamableZoneHosts)
-	{
-		const CigPODWeakPtr<const CReplicatedEntity> pParent = pRepEnt->GetParent();
-		if (pParent.IsValid() && pParent->GetEntityClassCRC() == 1201409309u)
+		const STerritory& territory = m_active.territories[i];
+		json_t* item = json_array_get(list, i);
+		if (territory.boxHost != SIZE_MAX)
 		{
-			return true;
+			references[territory.boxHost].push_back(json_object_get(item, "BoxCells"));
 		}
-		return false;
+		if (territory.octHost != SIZE_MAX)
+		{
+			references[territory.octHost].push_back(json_object_get(item, "OctTiles"));
+		}
 	}
-
-	if (m_territoryMode != ETerritoryMode::PlanetsAndMoons)
+	eastl::vector<IUniverseHierarchyService::SResolveEntityGEIDsRequest> requests;
+	std::unordered_map<uint64_t, size_t> byId;
+	for (size_t i = 0; i < groups.size(); ++i)
 	{
-		return false;
+		if (!m_groupIds[i].IsValid() || !byId.emplace(m_groupIds[i].GetValue(), i).second)
+		{
+			continue;
+		}
+		IUniverseHierarchyService::SResolveEntityGEIDsRequest request{};
+		request.entityId = m_groupIds[i];
+		request.relativeToEntityId = NET_ROOT_ENTITYID;
+		request.bIncludeMetadata = true;
+		requests.push_back(request);
+		if (m_roots[i].IsValid())
+		{
+			json_object_set_new(groups[i], "ClassName", json_string(m_roots[i]->GetEntityClassName()));
+		}
 	}
-
-	return pRepEnt->GetEntityClassCRC() == 2556207422u;
-}
-
-void CTerritoryManager::SetupTerritoriesByEntityHierarchy(CigPODWeakPtr<const CReplicatedEntity> pRootEnt)
-{
-	if (!pRootEnt.IsValid())
+	IUniverseHierarchyService* hierarchy = gEnv->pCIGServices->GetInternal()->GetUniverseHierarchyService();
+	if (!hierarchy && !requests.empty())
 	{
-		cigTrace(
-			static_cast<ESeverity>(3),
-			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-			"Territories Setup Error No Root Entity",
-			"Failed to setup territories by entity hierarchy, no root entity provided");
+		CryLogAlways("[Territories] Cannot resolve streaming groups for file: %s", filename.c_str());
 		return;
 	}
-
-	CRY_ASSERT(!m_processingConfigReload);
-
-	if (m_configListenerId != 0)
+	m_exportFuture.Cancel();
+	if (requests.empty())
 	{
-		ICIGServicesExternal* pExternalServices = gEnv->pCIGServices->GetExternal();
-		if (IConfigService* pConfigService = pExternalServices->GetConfigService())
+		if (json_dump_file(snapshot.get(), filename.c_str(), JSON_INDENT(2)) != 0)
 		{
-			pConfigService->RemoveConfigListener(m_configListenerId);
+			CryLogAlways("[Territories] Failed to export configuration: %s", filename.c_str());
 		}
-		m_configListenerId = 0;
-	}
-
-	ClearTerritories();
-
-	CigPODWeakPtr<CReplicatedEntity>::const_pointer_cast(pRootEnt)->ForEachChildRecursive([this](CigPODWeakPtr<CReplicatedEntity> pChildEnt)
-	{
-		if (IsEntityValidTerritoryRoot(pChildEnt))
-		{
-			STerritory& territory = CreateTerritory();
-			if (const char* szName = pChildEnt->GetName())
-			{
-				territory.m_name = szName;
-			}
-			AddRootToTerritory(territory, pChildEnt);
-		}
-		return true;
-	});
-
-	cigTrace(
-		static_cast<ESeverity>(5),
-		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-		"Territories Entity Hierarchy Setup Finished",
-		"Finished setting up $$ territories based on entity hierarchy traversal",
-		cigTraceFld_ulong<cigTraceFldDef_Count>("numTerritories", static_cast<unsigned long>(m_territories.size())));
-
-	if (m_onTerritoriesSetupFinished)
-	{
-		m_onTerritoriesSetupFinished(static_cast<unsigned int>(m_territories.size()));
-	}
-}
-
-void CTerritoryManager::SetupTerritoriesByConfigurationFileStart(CigPODWeakPtr<const CReplicatedEntity> pRootEnt)
-{
-	if (m_processingConfigReload)
-	{
 		return;
 	}
-
-	m_processingConfigReload = true;
-
-	if (m_pendingTerritories.empty() && m_pendingStreamingGroups.empty())
+	using Response = CigResult<eastl::vector<IUniverseHierarchyService::SResolveEntityGEIDsResponse>, CigError>;
+	CFuture<Response> future = hierarchy->ResolveEntityGEIDs(gEnv->GetShardId(), requests, true, 120);
+	m_exportFuture = future.OnResolved([document = std::shared_ptr<json_t>(std::move(snapshot)), groups = std::move(groups),
+		byId = std::move(byId), references = std::move(references), file = CryStringT<char>(filename.c_str())](Response&& response)
 	{
-		if (!InitializeTerritoryConfig(pRootEnt) || m_territoryMode != ETerritoryMode::ConfigurationFile)
+		if (!response)
 		{
-			m_processingConfigReload = false;
+			CryLogAlways("[Territories] Failed to resolve streaming groups for file: %s", file.c_str());
 			return;
 		}
-	}
-
-	if (m_pendingTerritories.empty())
-	{
-		cigTrace(
-			static_cast<ESeverity>(3),
-			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-			"Territories Config Not Loaded",
-			"Configuration was not loaded. Check the log to see all the file issues");
-		m_processingConfigReload = false;
-		return;
-	}
-
-	cigTrace(
-		static_cast<ESeverity>(5),
-		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-		"Territories Setup",
-		"Setting up $$ streaming groups in $$ territories based on current configuration",
-		static_cast<unsigned long>(m_pendingStreamingGroups.size()),
-		static_cast<unsigned long>(m_pendingTerritories.size()));
-
-	ICIGServicesInternal* pInternalServices = gEnv->pCIGServices->GetInternal();
-	IUniverseHierarchyService* pUniverseHierarchy = pInternalServices->GetUniverseHierarchyService();
-	if (pUniverseHierarchy == nullptr)
-	{
-		SetupTerritoriesByConfigurationFileFinish();
-		return;
-	}
-
-	eastl::vector<IUniverseHierarchyService::SResolveSuperGUIDsRequest> superGuidsRequestList;
-	eastl::vector<size_t> superGuidIndexes;
-
-	for (size_t i = 0; i < m_pendingStreamingGroups.size(); ++i)
-	{
-		const SStreamingGroupData& streamingGroup = m_pendingStreamingGroups[i];
-		if (streamingGroup.m_entityId.IsValid())
+		for (const IUniverseHierarchyService::SResolveEntityGEIDsResponse& entry : response.GetSuccess())
 		{
-			continue;
-		}
-
-		if (streamingGroup.m_superGUID.IsValid())
-		{
-			IUniverseHierarchyService::SResolveSuperGUIDsRequest request{};
-			request.relativeToEntityId = streamingGroup.m_superGUID.GetRelativeToEntityId();
-			request.superGUID = streamingGroup.m_superGUID.GetGuids();
-			request.bIncludeMetadata = false;
-			superGuidsRequestList.push_back(std::move(request));
-			superGuidIndexes.push_back(i);
-		}
-		else if (streamingGroup.m_locationId != 0)
-		{
-			cigTrace(
-				static_cast<ESeverity>(3),
-				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-				"Location IDs Not Supported",
-				"Resolving of Location IDs is not available. Use SuperGUIDs instead");
-		}
-		else
-		{
-			cigTrace(
-				static_cast<ESeverity>(3),
-				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-				"Unresolvable Territory",
-				"The config did not specify any resolvable identifier");
-		}
-	}
-
-	if (superGuidsRequestList.empty())
-	{
-		SetupTerritoriesByConfigurationFileFinish();
-		return;
-	}
-
-	CFuture<CigResult<eastl::vector<IUniverseHierarchyService::SResolveSuperGUIDsResponse>, CigError>> resolveFuture =
-		pUniverseHierarchy->ResolveSuperGUIDs(gEnv->GetShardId(), superGuidsRequestList, false, 120);
-
-	m_resolveSuperGUIDsFuture = resolveFuture.OnResolved(
-		[this, superGuidIndexes = std::move(superGuidIndexes), pRootEnt](CigResult<eastl::vector<IUniverseHierarchyService::SResolveSuperGUIDsResponse>, CigError>&& result) mutable
-		{
-			if (result)
+			const std::unordered_map<uint64_t, size_t>::const_iterator found = byId.find(entry.entityId.GetValue());
+			if (found == byId.end() || entry.superGUID.empty())
 			{
-				std::shared_ptr<SuperGUIDResolvedContext> ctx = std::make_shared<SuperGUIDResolvedContext>();
-				ctx->m_superGuidIndexes = std::move(superGuidIndexes);
-				ctx->m_resolvedSuperGuids = std::move(result.GetSuccess());
-
-				static JobManager::SRefillQueue s_refillQueue("RESOLVE_SUPER_GUIDS");
-				gEnv->pJobManager->SubmitBackgroundJob(
-					&m_resolveSuperGUIDsWorkState,
-					&s_refillQueue,
-					[this, ctx]()
-					{
-						for (size_t superGuidIndex = 0; superGuidIndex < ctx->m_resolvedSuperGuids.size(); ++superGuidIndex)
-						{
-							CRY_ASSERT(superGuidIndex < ctx->m_superGuidIndexes.size());
-							const size_t groupIdx = ctx->m_superGuidIndexes[superGuidIndex];
-							SStreamingGroupData& streamingGroup = m_pendingStreamingGroups[groupIdx];
-							const IUniverseHierarchyService::SResolveSuperGUIDsResponse& resolved = ctx->m_resolvedSuperGuids[superGuidIndex];
-							if (resolved.remainingSuperGUID.empty())
-							{
-								streamingGroup.m_entityId = resolved.entityId;
-							}
-							else
-							{
-								cigFld::ContentList guidList(10);
-								guidList.AddContent("Full SuperGUID: ", 0);
-								for (const CryGUID& guid : streamingGroup.m_superGUID.GetGuids())
-								{
-									guidList.AddContent("$$", 1, cigTraceFld_text<cigTraceFldDef_GUID>(guid.ToString().c_str()));
-								}
-								guidList.AddContent(". Remaining SuperGUID: ", 0);
-								for (const CryGUID& guid : resolved.remainingSuperGUID)
-								{
-									guidList.AddContent("$$", 1, cigTraceFld_text<cigTraceFldDef_GUID>(guid.ToString().c_str()));
-								}
-
-								cigTrace(
-									static_cast<ESeverity>(3),
-									{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-									"Partial SuperGUID Resolution",
-									"Universe Hierarchy Service failed to fully resolve \"$$\". ",
-									cigTraceFld_text<cigTraceFldDef_Text>(nullptr, streamingGroup.m_name.c_str()),
-									guidList);
-							}
-						}
-
-						m_modelFunctorQueue->Push([this]()
-						{
-							SetupTerritoriesByConfigurationFileFinish();
-						});
-					});
+				continue;
 			}
-			else
+			const CSuperGUID guid(NET_ROOT_ENTITYID, entry.superGUID);
+			if (!guid.IsValid() || guid.GetRelativeToEntityId() != NET_ROOT_ENTITYID)
 			{
-				cigTrace(
-					static_cast<ESeverity>(3),
-					{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-					"SuperGUIDs Resolution Failed",
-					"Universe Hierarchy Service failed to resolve the provided SuperGUIDs. Error: $$",
-					result.GetError());
-
-				m_modelFunctorQueue->Push([this, pRootEnt]()
+				continue;
+			}
+			CryStringT<char> text;
+			guid.Destruct(text);
+			json_t* group = groups[found->second];
+			json_object_set_new(group, "SuperGUID", json_string(text.c_str()));
+			for (json_t* reference : references[found->second])
+			{
+				json_object_set_new(reference, "SuperGUID", json_string(text.c_str()));
+			}
+			if (entry.metadata.has_value())
+			{
+				const IUniverseHierarchyService::SEntityMetadata& metadata = entry.metadata.value();
+				static const char* const types[] = {"Invalid", "Universe", "SolarSystem", "ObjectContainer", "Location", "Editor"};
+				const uint32_t type = static_cast<uint32_t>(metadata.type);
+				json_t* fields = json_object();
+				json_object_set_new(group, "Metadata", fields);
+				json_object_set_new(fields, "LocationID", json_integer(metadata.locationId));
+				json_object_set_new(fields, "LocationName", json_string(metadata.locationName.c_str()));
+				json_object_set_new(fields, "OCName", json_string(metadata.ocName.c_str()));
+				json_object_set_new(fields, "TypeName", json_string(types[type < 6 ? type : 0]));
+				json_object_set_new(fields, "Entities", json_integer(metadata.numEntities));
+				json_object_set_new(fields, "EntitiesMoveable", json_integer(metadata.numEntitiesMoveable));
+				json_object_set_new(fields, "EntitiesImmovable", json_integer(metadata.numEntitiesImmovable));
+			}
+		}
+		json_t* territories = json_object_get(document.get(), "Territories");
+		for (size_t i = 0; i < json_array_size(territories); ++i)
+		{
+			json_t* item = json_array_get(territories, i);
+			json_t* roots = json_object_get(item, "StreamingGroups");
+			for (size_t j = json_array_size(roots); j > 0; --j)
+			{
+				if (json_string_length(json_object_get(json_array_get(roots, j - 1), "SuperGUID")) == 0)
 				{
-					m_pendingTerritories.clear();
-					m_pendingStreamingGroups.clear();
-					m_processingConfigReload = false;
-					InitializeTerritoryConfigByFallbackMode(pRootEnt);
-				});
-			}
-		});
-}
-
-void CTerritoryManager::SetupTerritoriesByConfigurationFileFinish()
-{
-	if (m_territoryMode != ETerritoryMode::ConfigurationFile)
-	{
-		m_pendingTerritories.clear();
-		m_pendingStreamingGroups.clear();
-		m_unresolvedStreamingGroups.clear();
-		m_processingConfigReload = false;
-		return;
-	}
-
-	ClearTerritories();
-	m_territories.swap(m_pendingTerritories);
-	m_unresolvedStreamingGroups.clear();
-
-	for (const SStreamingGroupData& streamingGroup : m_pendingStreamingGroups)
-	{
-		if (!streamingGroup.m_entityId.IsValid())
-		{
-			cigFld::ContentList guidList(10);
-			guidList.AddContent("Full SuperGUID: ", 0);
-			for (const CryGUID& guid : streamingGroup.m_superGUID.GetGuids())
-			{
-				guidList.AddContent("$$", 1, cigTraceFld_text<cigTraceFldDef_GUID>(guid.ToString().c_str()));
-			}
-
-			cigTrace(
-				static_cast<ESeverity>(3),
-				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(31), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-				"Unresolved Streaming Group",
-				"Streaming Group used in territory has not been resolved to a valid entity id - name=\"$$\" superGUID:",
-				cigTraceFld_text<cigTraceFldDef_Asset>(nullptr, streamingGroup.m_name.c_str()),
-				cigTraceFld_text<cigTraceFldDef_Text>("name", streamingGroup.m_name.c_str()),
-				guidList);
-			continue;
-		}
-
-		const CigPODWeakPtr<const CReplicatedEntity> pRepEnt = m_pModel->ExternalGetReplicatedEntity(streamingGroup.m_entityId);
-		if (pRepEnt.IsValid())
-		{
-			if (streamingGroup.m_territoryIndex < m_territories.size())
-			{
-				AddRootToTerritory(m_territories[streamingGroup.m_territoryIndex], pRepEnt);
-			}
-		}
-		else
-		{
-			cigFld::ContentList guidList(10);
-			guidList.AddContent("Full SuperGUID: ", 0);
-			for (const CryGUID& guid : streamingGroup.m_superGUID.GetGuids())
-			{
-				guidList.AddContent("$$", 1, cigTraceFld_text<cigTraceFldDef_GUID>(guid.ToString().c_str()));
-			}
-
-			cigTrace(
-				static_cast<ESeverity>(7),
-				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-				"Unresolved Streaming Group",
-				"Streaming Group used in territory has no corresponding replicated entity in model - name=\"$$\" entityId=$$ superGUID:",
-				cigTraceFld_text<cigTraceFldDef_Text>("name", streamingGroup.m_name.c_str()),
-				cigTraceFld_entityId<cigTraceFldDef_EntityId>(streamingGroup.m_entityId),
-				guidList);
-			m_unresolvedStreamingGroups.emplace(streamingGroup.m_entityId, streamingGroup.m_territoryIndex);
-		}
-	}
-
-	m_pendingTerritories.clear();
-	m_pendingStreamingGroups.clear();
-	m_processingConfigReload = false;
-
-	cigTrace(
-		static_cast<ESeverity>(5),
-		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-		"Territories Config Setup Finished",
-		"Finished setting up $$ territories based on current configuration",
-		cigTraceFld_ulong<cigTraceFldDef_Count>("numTerritories", static_cast<unsigned long>(m_territories.size())));
-
-	if (m_onTerritoriesSetupFinished)
-	{
-		m_onTerritoriesSetupFinished(static_cast<unsigned int>(m_territories.size()));
-	}
-}
-
-bool CTerritoryManager::InitializeTerritoryConfig(CigPODWeakPtr<const CReplicatedEntity> pRootEnt)
-{
-	const EInitByConfigServiceResult serviceResult = InitializeTerritoryConfigByService();
-	if (serviceResult == EInitByConfigServiceResult::Success)
-	{
-		return true;
-	}
-
-	CigResult<CryStringT<char>, EInitByConfigFileError> fileResult = InitializeTerritoryConfigByFile();
-	if (fileResult)
-	{
-		if (serviceResult == EInitByConfigServiceResult::FailedConfigNotFound && m_config->seed_configuration.m_value)
-		{
-			UpsertConfigToConfigService(std::move(fileResult.GetSuccess()));
-		}
-		return true;
-	}
-
-	return InitializeTerritoryConfigByFallbackMode(pRootEnt);
-}
-
-CTerritoryManager::EInitByConfigServiceResult CTerritoryManager::InitializeTerritoryConfigByService()
-{
-	ICIGServicesExternal* pExternalServices = gEnv->pCIGServices->GetExternal();
-	IConfigService* pConfigService = pExternalServices->GetConfigService();
-	if (pConfigService == nullptr)
-	{
-		cigTrace(
-			static_cast<ESeverity>(3),
-			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-			"Territories Setup Error No Config Service",
-			"Config file can't be set up by config service file, config service isn't available");
-		return EInitByConfigServiceResult::Failed;
-	}
-
-	bool hasParsedConfig = false;
-	SPendingConfig pendingConfig;
-	EInitByConfigServiceResult serviceResult = EInitByConfigServiceResult::Failed;
-
-	CigResult<SEtcdConfig, CigError> configResult = pConfigService->GetConfig("network", "territories");
-	if (configResult)
-	{
-		const SEtcdConfig& etcdConfig = configResult.GetSuccess();
-		std::optional<SPendingConfig> parsed = ParseTerritoryConfigString(etcdConfig.value.c_str(), etcdConfig.id.c_str(), etcdConfig.version);
-		if (parsed.has_value())
-		{
-			pendingConfig = std::move(*parsed);
-			hasParsedConfig = true;
-		}
-	}
-	else
-	{
-		const CigError& error = configResult.GetError();
-		if (error.GetErrorCode() == grpc::StatusCode::NOT_FOUND)
-		{
-			serviceResult = EInitByConfigServiceResult::FailedConfigNotFound;
-			cigTrace(
-				static_cast<ESeverity>(5),
-				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-				"Territory Config Not Found",
-				"The territory config could not be initialized from config service, the config was not found error=$$",
-				error.GetErrorMessage());
-		}
-		else
-		{
-			serviceResult = EInitByConfigServiceResult::Failed;
-			cigTrace(
-				static_cast<ESeverity>(3),
-				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-				"Failed to Fetch Territory Config",
-				"The territory config could not be initialized from config service, failed to retrieve config from the config service error=$$",
-				error.GetErrorMessage());
-		}
-	}
-
-	if (m_configListenerId == 0)
-	{
-		m_configListenerId = pConfigService->AddConfigListener(
-			"network",
-			"territories",
-			true,
-			[this](const SEtcdConfig& updatedConfig)
-			{
-				static JobManager::SRefillQueue s_refillQueue("PARSE_TERRITORY_CONFIG_STRING");
-				gEnv->pJobManager->SubmitBackgroundJob(
-					&m_parseTerritoryConfigStringWorkState,
-					&s_refillQueue,
-					[this, configPtr = &updatedConfig]()
-					{
-						std::optional<SPendingConfig> parsed = ParseTerritoryConfigString(
-							configPtr->value.c_str(),
-							configPtr->id.c_str(),
-							configPtr->version);
-						if (parsed.has_value())
-						{
-							m_modelFunctorQueue->Push([this, pending = std::move(*parsed)]() mutable
-							{
-								m_pendingTerritories = std::move(pending.m_pendingTerritories);
-								m_pendingStreamingGroups = std::move(pending.m_pendingStreamingGroups);
-								SetupTerritories(m_pModel->ExternalGetRootReplicatedEntity());
-							});
-						}
-					});
-			});
-	}
-
-	if (hasParsedConfig)
-	{
-		m_pendingTerritories = std::move(pendingConfig.m_pendingTerritories);
-		m_pendingStreamingGroups = std::move(pendingConfig.m_pendingStreamingGroups);
-		return EInitByConfigServiceResult::Success;
-	}
-
-	return serviceResult;
-}
-
-CigResult<CryStringT<char>, CTerritoryManager::EInitByConfigFileError> CTerritoryManager::InitializeTerritoryConfigByFile()
-{
-	const char* szFileName = m_config->default_config_file.m_value;
-	FILE* pFile = gEnv->pCryPak->FOpen(szFileName, "rb", 0);
-	if (pFile == nullptr)
-	{
-		cigTrace(
-			static_cast<ESeverity>(3),
-			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-			"Failed to Open Territory Config File",
-			"The territory config could not be initalized from local file, failed to open the territory config file $$",
-			cigTraceFld_text<cigTraceFldDef_Asset>("fileName", szFileName));
-		return CigResult<CryStringT<char>, EInitByConfigFileError>(EInitByConfigFileError::FailedOpeningFile);
-	}
-
-	gEnv->pCryPak->FSeek(pFile, 0, SEEK_END);
-	const size_t fileSize = gEnv->pCryPak->FTell(pFile);
-	gEnv->pCryPak->FSeek(pFile, 0, SEEK_SET);
-
-	eastl::vector<char> buffer;
-	if (static_cast<int>(fileSize) > 0)
-	{
-		buffer.resize(static_cast<int>(fileSize) + 1);
-		gEnv->pCryPak->FReadRaw(buffer.data(), 1u, fileSize, pFile, __FUNCTION__);
-		buffer[fileSize] = '\0';
-	}
-
-	gEnv->pCryPak->FClose(pFile);
-
-	const char* szData = buffer.data();
-	std::optional<SPendingConfig> parsed = ParseTerritoryConfigString(szData, szFileName, -1);
-	if (!parsed.has_value())
-	{
-		return CigResult<CryStringT<char>, EInitByConfigFileError>(EInitByConfigFileError::FailedParsingConfigString);
-	}
-
-	m_pendingTerritories = std::move(parsed->m_pendingTerritories);
-	m_pendingStreamingGroups = std::move(parsed->m_pendingStreamingGroups);
-	return CigResult<CryStringT<char>, EInitByConfigFileError>(CryStringT<char>(szData));
-}
-
-bool CTerritoryManager::InitializeTerritoryConfigByFallbackMode(CigPODWeakPtr<const CReplicatedEntity> pRootEnt)
-{
-	const int fallbackMode = m_config->fallback_territory_mode.m_value;
-	if (static_cast<unsigned int>(fallbackMode - 2) > 2u)
-	{
-		CRY_ASSERT_MESSAGE(false, "Territory manager mode %d is not supported as a fallback mode", fallbackMode);
-		return false;
-	}
-
-	m_territoryMode = static_cast<ETerritoryMode>(fallbackMode);
-	cigTrace(
-		static_cast<ESeverity>(5),
-		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-		"Setting up Territories in Fallback Mode",
-		"Setting up territories in fallback mode $$",
-		cigTraceFld_int<cigTraceFldDef_Int>("territoryMode", fallbackMode));
-
-	m_processingConfigReload = false;
-	SetupTerritoriesByEntityHierarchy(pRootEnt);
-	return true;
-}
-
-void CTerritoryManager::UpsertConfigToConfigService(CryStringT<char>&& configStr)
-{
-	SEtcdConfig territories;
-	territories.key = "network";
-	territories.id = "territories";
-	territories.value = std::move(configStr);
-	territories.version = -1;
-
-	SConfigParams configParams{};
-	configParams.productName = gEnv->szProductName;
-
-	ICIGServicesInternal* pInternalServices = gEnv->pCIGServices->GetInternal();
-	IEtcdConfigAdmin* pConfigAdmin = pInternalServices->GetConfigServiceAdmin();
-	CFuture<CigResult<SEtcdConfigVersion, CigError>> upsertFuture = pConfigAdmin->UpsertConfig(configParams, territories);
-
-	CFutureHandle handle = upsertFuture.OnResolved(
-		[&territories](CigResult<SEtcdConfigVersion, CigError>&& result)
-		{
-			if (result)
-			{
-				const SEtcdConfigVersion& ver = result.GetSuccess();
-				territories.versionName = ver.versionName;
-				territories.version = ver.version;
-				cigTrace(
-					static_cast<ESeverity>(5),
-					{ static_cast<ETraceTag>(222), static_cast<ETraceTag>(173), static_cast<ETraceTag>(21) },
-					"Territory Default Config Seeded",
-					"Config '$$' (Version $$) seeded",
-					cigTraceFld_text<cigTraceFldDef_Id>(nullptr, territories.id.c_str()),
-					cigTraceFld_text<cigTraceFldDef_VersionString>(nullptr, std::to_string(territories.version).c_str()));
-			}
-			else
-			{
-				cigTrace(
-					static_cast<ESeverity>(4),
-					{ static_cast<ETraceTag>(222), static_cast<ETraceTag>(173), static_cast<ETraceTag>(21) },
-					"Territory Default Config Seeding Failed",
-					"Seeding config failed with error $$",
-					result.GetError());
-			}
-		});
-
-	handle.Wait(__FUNCTION__);
-}
-
-std::optional<CTerritoryManager::SPendingConfig> CTerritoryManager::ParseTerritoryConfigString(const char* data, const char* fileName, int version)
-{
-	json_error_t jsonError;
-	json_t* pRoot = json_loads(data, 0, &jsonError);
-	if (pRoot == nullptr)
-	{
-		cigTrace(
-			static_cast<ESeverity>(3),
-			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173), static_cast<ETraceTag>(21) },
-			"Territories Config Load Error",
-			"Config '$$' (Version $$) failed to load! Failed to read Line: $$. Error: $$",
-			cigTraceFld_text<cigTraceFldDef_Asset>(nullptr, fileName),
-			cigTraceFld_text<cigTraceFldDef_VersionString>(nullptr, std::to_string(version).c_str()),
-			jsonError.line,
-			jsonError.text);
-		return std::nullopt;
-	}
-
-	eastl::vector<STerritory> pendingTerritories;
-	eastl::vector<SStreamingGroupData> pendingStreamingGroups;
-
-	json_t* pTerritoriesArray = json_object_get(pRoot, "Territories");
-	if (pTerritoriesArray != nullptr)
-	{
-		const size_t numTerritories = json_array_size(pTerritoriesArray);
-		if (numTerritories > 0)
-		{
-			pendingTerritories.reserve(numTerritories);
-			for (size_t i = 0; i < numTerritories; ++i)
-			{
-				json_t* pTerritoryObj = json_array_get(pTerritoriesArray, i);
-				json_t* pNameObj = json_object_get(pTerritoryObj, "Name");
-				json_t* pStreamingGroupsObj = json_object_get(pTerritoryObj, "StreamingGroups");
-				if (pNameObj == nullptr || pStreamingGroupsObj == nullptr)
-				{
-					cigTrace(
-						static_cast<ESeverity>(3),
-						{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173), static_cast<ETraceTag>(21) },
-						"Territories Config Attributes Error",
-						"Territory #$$ is invalid (missing attributes). Skipping. Source $$",
-						i,
-						cigTraceFld_text<cigTraceFldDef_Asset>(nullptr, fileName));
-					continue;
+					json_array_remove(roots, j - 1);
 				}
-
-				STerritory territory;
-				territory.m_name = json_string_value(pNameObj);
-				territory.m_territoryIndex = static_cast<uint16_t>(pendingTerritories.size());
-				pendingTerritories.push_back(std::move(territory));
-
-				const size_t numStreamingGroups = json_array_size(pStreamingGroupsObj);
-				for (size_t j = 0; j < numStreamingGroups; ++j)
+			}
+			for (const char* key : {"BoxCells", "OctTiles"})
+			{
+				if (!json_string_length(json_object_get(json_object_get(item, key), "SuperGUID")))
 				{
-					json_t* pGroupObj = json_array_get(pStreamingGroupsObj, j);
-					json_t* pGroupNameObj = json_object_get(pGroupObj, "Name");
-					json_t* pLocationIdObj = json_object_get(pGroupObj, "LocationID");
-					json_t* pSuperGuidObj = json_object_get(pGroupObj, "SuperGUID");
-					if (pGroupNameObj != nullptr)
-					{
-						SStreamingGroupData groupData;
-						groupData.m_territoryIndex = static_cast<uint16_t>(pendingTerritories.size() - 1);
-						groupData.m_name = json_string_value(pGroupNameObj);
-						if (pLocationIdObj != nullptr)
-						{
-							groupData.m_locationId = static_cast<uint32_t>(json_integer_value(pLocationIdObj));
-						}
-						if (pSuperGuidObj != nullptr)
-						{
-							groupData.m_superGUID.Construct(NET_ROOT_ENTITYID, json_string_value(pSuperGuidObj));
-						}
-
-						if (pLocationIdObj != nullptr || pSuperGuidObj != nullptr)
-						{
-							pendingStreamingGroups.push_back(std::move(groupData));
-						}
-						else
-						{
-							cigTrace(
-								static_cast<ESeverity>(3),
-								{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173), static_cast<ETraceTag>(21) },
-								"Territories Config Missing SuperGUID or LocationID",
-								"Streaming group $$ requires either a super GUID or a location ID",
-								groupData.m_name.c_str());
-						}
-					}
-					else
-					{
-						cigTrace(
-							static_cast<ESeverity>(3),
-							{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173), static_cast<ETraceTag>(21) },
-							"Territories Config Name Error",
-							"Territory #$$ has nameless streaming group #$$. Skipping. Source: $$",
-							i,
-							j,
-							cigTraceFld_text<cigTraceFldDef_Asset>(nullptr, fileName));
-					}
+					json_object_del(item, key);
 				}
 			}
 		}
-	}
-
-	json_decref(pRoot);
-
-	if (pendingTerritories.empty())
-	{
-		cigTrace(
-			static_cast<ESeverity>(3),
-			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173), static_cast<ETraceTag>(21) },
-			"Territory Config Error",
-			"Config '$$' (Version $$) failed to load! File did not define any territories",
-			cigTraceFld_text<cigTraceFldDef_Asset>(nullptr, fileName),
-			cigTraceFld_text<cigTraceFldDef_VersionString>(nullptr, std::to_string(version).c_str()));
-		return std::nullopt;
-	}
-
-	cigTrace(
-		static_cast<ESeverity>(5),
-		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173), static_cast<ETraceTag>(21) },
-		"Territory Config Loaded",
-		"Config '$$' (Version $$) loaded. $$ territories and $$ streaming groups",
-		cigTraceFld_text<cigTraceFldDef_Asset>(nullptr, fileName),
-		cigTraceFld_text<cigTraceFldDef_VersionString>(nullptr, std::to_string(version).c_str()),
-		pendingTerritories.size(),
-		pendingStreamingGroups.size());
-
-	SPendingConfig result;
-	result.m_pendingTerritories = std::move(pendingTerritories);
-	result.m_pendingStreamingGroups = std::move(pendingStreamingGroups);
-	return result;
-}
-
-void CTerritoryManager::WriteCurrentTerritoryConfigurationFile(const char* file)
-{
-	struct STerritoryInfo
-	{
-		CryStringT<char> m_name;
-		eastl::vector<CigPODWeakPtr<const CReplicatedEntity>> m_roots;
-	};
-
-	ICIGServicesInternal* pInternalServices = gEnv->pCIGServices->GetInternal();
-	IUniverseHierarchyService* pUniverseHierarchy = pInternalServices->GetUniverseHierarchyService();
-	if (pUniverseHierarchy == nullptr)
-	{
-		CRY_ASSERT_MESSAGE(false, "pUniverseHierarchy");
-		cigTrace(
-			static_cast<ESeverity>(3),
-			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-			"IUniverseHierarchyService Not Available",
-			"The IUniverseHierarchyService is not available");
-		return;
-	}
-
-	eastl::vector<STerritoryInfo> territoryInfo;
-	territoryInfo.reserve(m_territories.size());
-	eastl::vector<IUniverseHierarchyService::SResolveEntityGEIDsRequest> resolveRequest;
-
-	for (const STerritory& territory : m_territories)
-	{
-		STerritoryInfo info;
-		info.m_name = territory.m_name;
-		info.m_roots = territory.m_roots;
-		for (const CigPODWeakPtr<const CReplicatedEntity>& pRoot : territory.m_roots)
+		if (json_dump_file(document.get(), file.c_str(), JSON_INDENT(2)) != 0)
 		{
-			if (pRoot.IsValid())
-			{
-				IUniverseHierarchyService::SResolveEntityGEIDsRequest req;
-				req.entityId = pRoot->GetEntityId();
-				req.relativeToEntityId = NET_ROOT_ENTITYID;
-				req.bIncludeMetadata = true;
-				resolveRequest.push_back(req);
-			}
+			CryLogAlways("[Territories] Failed to export configuration: %s", file.c_str());
 		}
-		territoryInfo.push_back(std::move(info));
-	}
-
-	CryStringT<char> fileName(file);
-	CFuture<CigResult<eastl::vector<IUniverseHierarchyService::SResolveEntityGEIDsResponse>, CigError>> resolveFuture =
-		pUniverseHierarchy->ResolveEntityGEIDs(gEnv->GetShardId(), resolveRequest, true, 120);
-
-	m_resolveEntityGEIDsFuture = resolveFuture.OnResolved(
-		[territoryInfo = std::move(territoryInfo), fileName = std::move(fileName)](CigResult<eastl::vector<IUniverseHierarchyService::SResolveEntityGEIDsResponse>, CigError>&& result)
-		{
-			if (!result)
-			{
-				cigTrace(
-					static_cast<ESeverity>(3),
-					{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173) },
-					"EntityGEID Resolution Failed",
-					"Universe Hierarchy Service failed to resolve the provided EntityIDs. Error: $$",
-					result.GetError());
-				return;
-			}
-
-			struct SEntityInfo
-			{
-				CryStringT<char> szSuperGuid;
-				const IUniverseHierarchyService::SEntityMetadata* pMetadata = nullptr;
-			};
-
-			const eastl::vector<IUniverseHierarchyService::SResolveEntityGEIDsResponse>& superGuids = result.GetSuccess();
-			struct SEntityInfoResolver
-			{
-				const eastl::vector<IUniverseHierarchyService::SResolveEntityGEIDsResponse>& superGuids;
-
-				SEntityInfo operator()(EntityId id) const
-				{
-					SEntityInfo entityInfo;
-					for (const IUniverseHierarchyService::SResolveEntityGEIDsResponse& entry : superGuids)
-					{
-						if (entry.entityId == id)
-						{
-							const CSuperGUID superGuid(NET_ROOT_ENTITYID, entry.superGUID);
-							superGuid.Destruct(entityInfo.szSuperGuid);
-							if (entry.metadata.has_value())
-							{
-								entityInfo.pMetadata = &entry.metadata.value();
-							}
-							break;
-						}
-					}
-					return entityInfo;
-				}
-			};
-			const SEntityInfoResolver resolveEntityInfo{ superGuids };
-
-			json_t* pJsonRoot = json_object();
-			json_t* pTerritoriesArray = json_array();
-			json_object_set_new(pJsonRoot, "Territories", pTerritoriesArray);
-
-			for (const STerritoryInfo& territory : territoryInfo)
-			{
-				if (territory.m_roots.empty())
-				{
-					continue;
-				}
-
-				json_t* pTerritoryObj = json_object();
-				json_array_append_new(pTerritoriesArray, pTerritoryObj);
-
-				json_t* pStreamingGroupsArray = json_array();
-				json_object_set_new(pTerritoryObj, "Name", json_string(territory.m_name.c_str()));
-				json_object_set_new(pTerritoryObj, "StreamingGroups", pStreamingGroupsArray);
-
-				for (const CigPODWeakPtr<const CReplicatedEntity>& pRoot : territory.m_roots)
-				{
-					if (!pRoot.IsValid())
-					{
-						continue;
-					}
-
-					const EntityId entityId = pRoot->GetEntityId();
-					const SEntityInfo entityInfo = resolveEntityInfo(entityId);
-					if (entityInfo.szSuperGuid.empty())
-					{
-						const char* szEntityName = pRoot->GetName();
-						if (szEntityName == nullptr)
-						{
-							szEntityName = "<Entity Not Spawned>";
-						}
-						cigTrace(
-							static_cast<ESeverity>(4),
-							{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173), static_cast<ETraceTag>(21) },
-							"Territories Config Warning",
-							"Streaming Group $$ is has unresolvable EntityId $$",
-							szEntityName,
-							entityId);
-						continue;
-					}
-
-					json_t* pGroupObj = json_object();
-					json_array_append_new(pStreamingGroupsArray, pGroupObj);
-					const char* szName = pRoot->GetName();
-					json_object_set_new(pGroupObj, "Name", json_string(szName != nullptr ? szName : ""));
-					json_object_set_new(pGroupObj, "SuperGUID", json_string(entityInfo.szSuperGuid.c_str()));
-
-					if (entityInfo.pMetadata != nullptr)
-					{
-						static const char* const s_typeNames[] = { "Invalid", "Universe", "SolarSystem", "ObjectContainer", "Location", "Editor" };
-						uint32_t typeIdx = static_cast<uint32_t>(entityInfo.pMetadata->type);
-						if (typeIdx > 5u)
-						{
-							typeIdx = 5u;
-						}
-						json_object_set_new(pGroupObj, "Name", json_string(entityInfo.pMetadata->name.c_str()));
-						json_object_set_new(pGroupObj, "OCName", json_string(entityInfo.pMetadata->ocName.c_str()));
-						json_object_set_new(pGroupObj, "LocationID", json_integer(entityInfo.pMetadata->locationId));
-						json_object_set_new(pGroupObj, "LocationName", json_string(entityInfo.pMetadata->locationName.c_str()));
-						json_object_set_new(pGroupObj, "Type", json_integer(static_cast<json_int_t>(entityInfo.pMetadata->type)));
-						json_object_set_new(pGroupObj, "TypeName", json_string(s_typeNames[typeIdx]));
-						json_object_set_new(pGroupObj, "Entities", json_integer(entityInfo.pMetadata->numEntities));
-						json_object_set_new(pGroupObj, "EntitiesMoveable", json_integer(entityInfo.pMetadata->numEntitiesMoveable));
-						json_object_set_new(pGroupObj, "EntitiesImmovable", json_integer(entityInfo.pMetadata->numEntitiesImmovable));
-					}
-				}
-			}
-
-			const int dumpResult = json_dump_file(pJsonRoot, fileName.c_str(), JSON_INDENT(2));
-			json_decref(pJsonRoot);
-
-			if (dumpResult != 0)
-			{
-				cigTrace(
-					static_cast<ESeverity>(3),
-					{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(173), static_cast<ETraceTag>(21) },
-					"Territory Config Write to File Failed",
-					"Failed to write territory config file, errorCode=$$",
-					cigTraceFld_int<cigTraceFldDef_Int>("errorCode", dumpResult));
-			}
-		});
-}
-
-void CTerritoryManager::NetDumpTerritory(const STerritory& territory) const
-{
-	const_cast<CIGRWLock&>(territory.m_governingViewLock).RLock(__FUNCSIG__, "territory.m_governingViewLock", true);
-
-	CryStringT<char> governingViewStr("<unassigned>");
-	if (const std::shared_ptr<IReplicationView> pGoverningView = territory.m_pGoverningView.lock())
-	{
-		const SConnectionId& connId = pGoverningView->GetConnectionId();
-		const CryFixedStringT<37> nodeIdStr = CryGUID::Destruct(pGoverningView->GetRemoteNetworkNodeId());
-		governingViewStr.Format("<connectionId={%u,%u} nodeId=%s>", connId.GetIndex(), connId.GetSalt(), nodeIdStr.c_str());
-	}
-
-	CryLogAlways("  Index: %hu", territory.m_territoryIndex);
-	CryLogAlways("  Name: %s", territory.m_name.c_str());
-	CryLogAlways("  Governing View: %s\n", governingViewStr.c_str());
-
-	const_cast<CIGRWLock&>(territory.m_governingViewLock).RUnlock();
-}
-
-void CTerritoryManager::ClearTerritories()
-{
-	for (const STerritory& territory : m_territories)
-	{
-		for (const CigPODWeakPtr<const CReplicatedEntity>& pRoot : territory.m_roots)
-		{
-			if (pRoot.IsValid())
-			{
-				CigPODWeakPtr<CReplicatedEntity>::const_pointer_cast(pRoot)->SetTerritoryIndex(0xFFFF);
-			}
-		}
-	}
-	m_territories.clear();
+	});
 }

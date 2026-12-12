@@ -1,4 +1,5 @@
 #include "StdAfx.h"
+#include <CryNetwork/IShardSupervisorService.h>
 #include "NetChannel.h"
 #include "AntiCheat.h"
 #include "HalfSipHash.h"

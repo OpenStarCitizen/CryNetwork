@@ -1,196 +1,119 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
-
-#include <CryMath/Cry_Math.h>
-#include <CryMath/Cry_Geo.h>
 
 class CBoxGridIndexer
 {
 public:
-	CBoxGridIndexer()
-		: m_posOffset(0.0, 0.0, 0.0)
-		, m_cellScale(0.0, 0.0, 0.0)
-		, m_gridDimensions{ 0u, 0u, 0u }
-		, m_depositMasks{ 0u, 0u, 0u }
-		, m_totalBits(0u)
-	{
-	}
+	using Coordinates = std::array<uint32_t, 3>;
+	using Position = std::array<double, 3>;
 
-	CBoxGridIndexer(const Vec3_tpl<double>& minBounds, const Vec3_tpl<double>& maxBounds, const unsigned int bitsPerAxis[3])
-		: m_posOffset(0.0, 0.0, 0.0)
-		, m_cellScale(0.0, 0.0, 0.0)
-		, m_gridDimensions{ 0u, 0u, 0u }
-		, m_depositMasks{ 0u, 0u, 0u }
-		, m_totalBits(0u)
+	bool Initialize(const Position& cellSize, const Coordinates& dimensions)
 	{
-		Initialize(minBounds, maxBounds, bitsPerAxis[0], bitsPerAxis[1], bitsPerAxis[2]);
-	}
-
-	void Initialize(const Vec3_tpl<double>& minBounds, const Vec3_tpl<double>& maxBounds, unsigned int xBits, unsigned int yBits, unsigned int zBits)
-	{
-		m_posOffset = minBounds;
-		const unsigned int axisBits[3] = { xBits, yBits, zBits };
-		m_totalBits = xBits + yBits + zBits;
-
-		for (unsigned int axis = 0u; axis < 3u; ++axis)
+		Coordinates remaining{};
+		unsigned int total = 0;
+		for (unsigned int axis = 0; axis < 3; ++axis)
 		{
-			const unsigned int bits = axisBits[axis];
-			m_gridDimensions[axis] = bits < 32u ? (1u << bits) : 0xFFFFFFFFu;
-			const double extent = maxBounds[axis] - minBounds[axis];
-			m_cellScale[axis] = extent > 0.0 ? static_cast<double>(m_gridDimensions[axis]) / extent : 0.0;
-			m_depositMasks[axis] = 0u;
+			if (dimensions[axis] == 0 || cellSize[axis] < 0.0001 || !std::isfinite(cellSize[axis] * 0.5 * dimensions[axis]))
+			{
+				return false;
+			}
+			for (uint32_t value = dimensions[axis] - 1; value != 0; value >>= 1)
+			{
+				++remaining[axis];
+				++total;
+			}
+		}
+		if (total > 32)
+		{
+			return false;
 		}
 
-		unsigned int remainingBits[3] = { xBits, yBits, zBits };
-		unsigned int outBit = 0u;
-		unsigned int axisBit[3] = { 0u, 0u, 0u };
-		while (outBit < m_totalBits && outBit < 32u)
+		m_cellSize = cellSize;
+		m_gridDimensions = dimensions;
+		m_totalBits = total;
+		m_depositMasks = {};
+		for (unsigned int axis = 0; axis < 3; ++axis)
 		{
-			bool anyAssigned = false;
-			for (unsigned int axis = 0u; axis < 3u; ++axis)
+			m_posOffset[axis] = cellSize[axis] * 0.5 * dimensions[axis];
+			m_cellScale[axis] = 1.0 / cellSize[axis];
+		}
+		for (unsigned int bit = 0; bit < total; )
+		{
+			for (unsigned int axis = 0; axis < 3; ++axis)
 			{
-				if (axisBit[axis] < remainingBits[axis] && outBit < 32u)
+				if (remaining[axis] != 0)
 				{
-					m_depositMasks[axis] |= (1u << outBit);
-					++axisBit[axis];
-					++outBit;
-					anyAssigned = true;
+					m_depositMasks[axis] |= 1u << bit;
+					++bit;
+					--remaining[axis];
 				}
 			}
-			if (!anyAssigned)
-			{
-				break;
-			}
 		}
+		return true;
 	}
 
-	unsigned int GetCellIndex(const Vec3_tpl<double>& worldPos) const
+	template<typename TVector>
+	uint32_t GetCellIndex(const TVector& position) const
 	{
-		unsigned int index = 0u;
-		for (unsigned int axis = 0u; axis < 3u; ++axis)
+		Coordinates coords{};
+		for (unsigned int axis = 0; axis < 3; ++axis)
 		{
-			const unsigned int coord = QuantizeAxis(worldPos[axis], axis);
-			index |= DepositBits(coord, m_depositMasks[axis]);
+			const double scaled = (position[axis] + m_posOffset[axis]) * m_cellScale[axis];
+			coords[axis] = static_cast<uint32_t>(std::clamp(scaled, 0.0, double(m_gridDimensions[axis] - 1)));
+		}
+		return IndexFromCoords(coords);
+	}
+
+	uint32_t IndexFromCoords(const Coordinates& coords) const
+	{
+		uint32_t index = 0;
+		for (unsigned int axis = 0; axis < 3; ++axis)
+		{
+			uint32_t value = coords[axis];
+			for (uint32_t mask = m_depositMasks[axis]; mask; mask &= mask - 1)
+			{
+				if (value & 1)
+				{
+					index |= mask & (0u - mask);
+				}
+				value >>= 1;
+			}
 		}
 		return index;
 	}
 
-	void GetCellCoords(unsigned int cellIndex, unsigned int outCoords[3]) const
+	Coordinates GetCellCoords(uint32_t index) const
 	{
-		for (unsigned int axis = 0u; axis < 3u; ++axis)
+		Coordinates coords{};
+		for (unsigned int axis = 0; axis < 3; ++axis)
 		{
-			outCoords[axis] = ExtractBits(cellIndex, m_depositMasks[axis]);
+			uint32_t bit = 1;
+			for (uint32_t mask = m_depositMasks[axis]; mask; mask &= mask - 1)
+			{
+				if (index & (mask & (0u - mask)))
+				{
+					coords[axis] |= bit;
+				}
+				bit <<= 1;
+			}
 		}
+		return coords;
 	}
 
-	void GetCellBounds(unsigned int cellIndex, Vec3_tpl<double>& outMin, Vec3_tpl<double>& outMax) const
-	{
-		unsigned int coords[3] = { 0u, 0u, 0u };
-		GetCellCoords(cellIndex, coords);
-		for (unsigned int axis = 0u; axis < 3u; ++axis)
-		{
-			const double invScale = m_cellScale[axis] > 0.0 ? (1.0 / m_cellScale[axis]) : 0.0;
-			outMin[axis] = m_posOffset[axis] + static_cast<double>(coords[axis]) * invScale;
-			outMax[axis] = m_posOffset[axis] + static_cast<double>(coords[axis] + 1u) * invScale;
-		}
-	}
-
-	unsigned int GetTotalBits() const
-	{
-		return m_totalBits;
-	}
-
-	unsigned int GetMaxCellCount() const
-	{
-		return m_totalBits < 32u ? (1u << m_totalBits) : 0xFFFFFFFFu;
-	}
-
-	const Vec3_tpl<double>& GetPosOffset() const
-	{
-		return m_posOffset;
-	}
-
-	const Vec3_tpl<double>& GetCellScale() const
-	{
-		return m_cellScale;
-	}
-
-	const unsigned int* GetGridDimensions() const
-	{
-		return m_gridDimensions;
-	}
-
-	const unsigned int* GetDepositMasks() const
-	{
-		return m_depositMasks;
-	}
+	const Position& GetCellSize() const { return m_cellSize; }
+	const Coordinates& GetGridDimensions() const { return m_gridDimensions; }
+	unsigned int GetTotalBits() const { return m_totalBits; }
+	uint64_t GetMaxCellCount() const { return uint64_t(1) << m_totalBits; }
 
 private:
-	unsigned int QuantizeAxis(double value, unsigned int axis) const
-	{
-		const unsigned int dim = m_gridDimensions[axis];
-		if (dim == 0u || m_cellScale[axis] <= 0.0)
-		{
-			return 0u;
-		}
-		const double scaled = (value - m_posOffset[axis]) * m_cellScale[axis];
-		if (scaled <= 0.0)
-		{
-			return 0u;
-		}
-		const double maxCoord = static_cast<double>(dim - 1u);
-		if (scaled >= maxCoord)
-		{
-			return dim - 1u;
-		}
-		return static_cast<unsigned int>(scaled);
-	}
-
-	static unsigned int DepositBits(unsigned int value, unsigned int mask)
-	{
-		unsigned int result = 0u;
-		unsigned int srcBit = 1u;
-		for (unsigned int bit = 0u; bit < 32u && mask != 0u; ++bit)
-		{
-			const unsigned int testBit = 1u << bit;
-			if ((mask & testBit) != 0u)
-			{
-				if ((value & srcBit) != 0u)
-				{
-					result |= testBit;
-				}
-				srcBit <<= 1u;
-				mask &= ~testBit;
-			}
-		}
-		return result;
-	}
-
-	static unsigned int ExtractBits(unsigned int value, unsigned int mask)
-	{
-		unsigned int result = 0u;
-		unsigned int dstBit = 1u;
-		for (unsigned int bit = 0u; bit < 32u && mask != 0u; ++bit)
-		{
-			const unsigned int testBit = 1u << bit;
-			if ((mask & testBit) != 0u)
-			{
-				if ((value & testBit) != 0u)
-				{
-					result |= dstBit;
-				}
-				dstBit <<= 1u;
-				mask &= ~testBit;
-			}
-		}
-		return result;
-	}
-
-	Vec3_tpl<double> m_posOffset;
-	Vec3_tpl<double> m_cellScale;
-	unsigned int m_gridDimensions[3];
-	unsigned int m_depositMasks[3];
-	unsigned int m_totalBits;
+	Position m_posOffset{};
+	Position m_cellScale{};
+	Position m_cellSize{};
+	Coordinates m_gridDimensions{1, 1, 1};
+	Coordinates m_depositMasks{};
+	unsigned int m_totalBits = 0;
 };

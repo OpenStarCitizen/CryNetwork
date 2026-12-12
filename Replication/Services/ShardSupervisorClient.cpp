@@ -1,7 +1,7 @@
 #include "StdAfx.h"
 #include "ShardSupervisorClient.h"
 
-#include <CigServices/ICIGServices.h>
+#include <CryNetwork/IShardSupervisorService.h>
 #include <CrySystem/ISystem.h>
 
 #include <utility>

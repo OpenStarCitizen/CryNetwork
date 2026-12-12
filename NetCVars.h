@@ -171,7 +171,6 @@ public:
 	int net_use_territory_manager;
 	int net_territory_register_server_only_on_ready_for_streaming;
 	int net_territory_ignore_unit_claim_labels;
-	int net_enable_load_cost_calculation;
 	int net_test_msg_bandwidth_limit;
 	int net_test_msg_min_size;
 	int net_test_msg_max_size;

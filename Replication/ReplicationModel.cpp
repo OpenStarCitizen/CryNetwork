@@ -14,7 +14,6 @@
 #include "Replication/Services/EntitySubscriptionServiceClient.h"
 #include "Replication/GameContextProxy.h"
 #include "Replication/IReplicationView.h"
-#include "Replication/LoadCostCalculator.h"
 #include "Replication/Services/MissionServiceClient.h"
 #include "Replication/ReplicatedEntity.h"
 #include "Replication/ReplicationViewEditor.h"
@@ -56,7 +55,7 @@ SReplicationModelConfig::SReplicationModelConfig(StartupConfig::IConfigManager* 
 	, track_authority_changes_class_crc(this, "track_authority_changes_class_crc", 0)
 	, entity_map_reserve_size(this, "entity_map_reserve_size", 350000)
 	, missing_parent_rejection_delay(this, "missing_parent_rejection_delay", 10.0f)
-	, enable_server_meshing(this, "enable_server_meshing", false)
+	, enable_server_meshing(this, "enable_server_meshing", true)
 {
 }
 
@@ -146,7 +145,6 @@ CReplicationModel::CReplicationModel(IGameContext* pGameContext, unsigned int fl
 	, m_alwaysStreamedInEntityClasses()
 	, m_statusPublisherHandle(0)
 	, m_unstreamableStreamingGroupRootCache()
-	, m_pLoadCostCalculator(nullptr)
 	, m_remoteHostTypeCounter()
 	, m_abandonedTokensQueue()
 	, m_isProcessingUnbinds(false)
@@ -174,21 +172,15 @@ CReplicationModel::CReplicationModel(IGameContext* pGameContext, unsigned int fl
 	if (isReplicantService)
 	{
 		const int territoryManagerMode = CNetCVars::Get().net_use_territory_manager;
-		if (territoryManagerMode > 0)
+		if (territoryManagerMode > 0 && !m_config->enable_server_meshing.m_value)
 		{
 			m_pTerritoryManagerLegacy = std::make_unique<CTerritoryManagerLegacy>(this, static_cast<CTerritoryManagerLegacy::ETerritoryMode>(territoryManagerMode));
 		}
 
 		if (m_config->enable_server_meshing.m_value != 0)
 		{
-			CigFixedSizeFunction<8, 0, void(unsigned int)> onTerritoriesSetupFinished = [this](unsigned int numTerritories)
-			{
-				CRY_ASSERT(m_pDGSManager->m_phase == 0);
-				m_pDGSManager->m_maxDGSCount = numTerritories;
-				m_pDGSManager->UpdateScalingProposal();
-			};
-			m_pTerritoryManager = std::make_unique<CTerritoryManager>(this, m_functorQueue, std::move(onTerritoriesSetupFinished));
-			m_pDGSManager = std::make_unique<CDGSManager>();
+			m_pDGSManager = std::make_unique<CDGSManager>(true);
+			m_pTerritoryManager = std::make_unique<CTerritoryManager>(this, m_functorQueue);
 			m_pDGSAssignmentManager = std::make_unique<CDGSAssignmentManager>(*this, *m_pDGSManager, m_pTerritoryManager.get());
 		}
 
@@ -257,11 +249,6 @@ CReplicationModel::CReplicationModel(IGameContext* pGameContext, unsigned int fl
 	}
 
 	QueueModelTickEstablisher();
-
-	if (isHybridDGS && CNetCVars::Get().net_enable_load_cost_calculation > 0)
-	{
-		m_pLoadCostCalculator = std::make_unique<CLoadCostCalculator>(this);
-	}
 
 	if (ITextModeConsole* pTextModeConsole = gEnv->pSystem->GetITextModeConsole())
 	{
@@ -344,11 +331,6 @@ void CReplicationModel::OnStartNetworkFrame_Sync()
 	if (m_pSpawnResolutionBridge != nullptr)
 	{
 		m_pSpawnResolutionBridge->MainThreadTick();
-	}
-
-	if (m_pLoadCostCalculator != nullptr)
-	{
-		m_pLoadCostCalculator->MainThreadTick();
 	}
 
 	if (!m_establisherQueue.Empty())
@@ -883,11 +865,6 @@ void CReplicationModel::UnbindUnsubscribedConnectionsFromHierarchy()
 		{
 			if (pListener != nullptr)
 			{
-				if (m_pTerritoryManager != nullptr && pListener->GetRemoteHostType() == EHostType::GameServer)
-				{
-					m_pTerritoryManager->OnReplicationViewDisconnected(pListener);
-				}
-
 				if (pListener->GetRemoteHostType() == EHostType::GameClient)
 				{
 					const CigPODWeakPtr<const CReplicatedEntity> pPlayerEntity = GetReplicatedEntity(pListener->GetClientPlayerEntityId());
@@ -2243,8 +2220,7 @@ void CReplicationModel::PublishConsoleStatusBuffers(std::vector<SStatusBufferEnt
 		SNetworkPerformance netPerformance;
 		gEnv->pNetwork->GetPerformanceStatistics(&netPerformance);
 
-		SNetworkProfilingStats profilingStats;
-		gEnv->pNetwork->ReadProfilingStatistics(&profilingStats);
+		const SNetworkProfilingStats profilingStats = gEnv->pNetwork->ReadProfilingStatistics();
 
 		const cig::SMemoryDisplayFormat upRate = CNetwork::s_pThis->MemoryDisplayFormat(
 			static_cast<double>(profilingStats.m_bandwidthStats.m_totalBitsPerSecondSent),
@@ -4043,7 +4019,7 @@ void CReplicationModel::OnViewLastUnbind(std::shared_ptr<IReplicationView> pSour
 			CigOptionalErrorResult<SDisconnectionInfo> result = m_pDGSManager->OnDGSUnused(pSourceView);
 			if (!result)
 			{
-				pSourceView->Disconnect(result.GetError());
+				pSourceView->Disconnect(std::move(result.GetError()));
 			}
 		}
 	}
@@ -4288,13 +4264,9 @@ void CReplicationModel::NetworkTickPreUpdate()
 
 		if (m_pStreamingBubbleManager != nullptr && m_pStarHashService != nullptr)
 		{
-			if (m_pTerritoryManager != nullptr && m_pTerritoryManager->m_config->enable_territory_usage_tracking.m_value != 0)
+			if (m_pTerritoryManager != nullptr)
 			{
-				CRY_ASSERT(CryGetCurrentThreadId() == CNetwork::GetThreadId());
-				for (CTerritoryManager::STerritory& territory : m_pTerritoryManager->m_territories)
-				{
-					territory.m_isInUse = false;
-				}
+				m_pTerritoryManager->ResetUsage();
 			}
 
 			m_pStreamingBubbleManager->UpdateBindCulling(m_subscriptionsForAllBatchesBitSet, m_pStarHashService);
@@ -7703,8 +7675,7 @@ void CReplicationModel::BeginDGSAssignmentPhase()
 {
 	if (m_pDGSManager != nullptr)
 	{
-		m_pDGSManager->AssertPhase(CDGSManager::EPhase::Maintenance);
-		m_pDGSManager->SetPhase(CDGSManager::EPhase::Assignment);
+		m_pDGSManager->BeginAssignment();
 	}
 }
 
@@ -7712,8 +7683,7 @@ void CReplicationModel::EndDGSAssignmentPhase()
 {
 	if (m_pDGSManager != nullptr)
 	{
-		m_pDGSManager->AssertPhase(CDGSManager::EPhase::Assignment);
-		m_pDGSManager->SetPhase(CDGSManager::EPhase::Maintenance);
+		m_pDGSManager->EndAssignment();
 	}
 }
 
@@ -8453,16 +8423,3 @@ void CReplicationModel::DoAsyncDisconnectPlayer(EntityId playerId, SDisconnectio
 	}
 }
 
-void CReplicationModel::RecvLoadBalancingScore(std::shared_ptr<IReplicationView> pSourceView, float loadBalancingScore)
-{
-	if (m_pDGSManager != nullptr)
-	{
-		const SConnectionId connectionId = pSourceView->GetConnectionId();
-		CRY_ASSERT(m_pDGSManager->m_phase == CDGSManager::EPhase::Maintenance);
-		const uint16_t index = m_pDGSManager->GetIndexForConnection(connectionId.GetIndex());
-		if (index != 0xFFFF)
-		{
-			m_pDGSManager->UpdateConfirmedScore(index, loadBalancingScore);
-		}
-	}
-}

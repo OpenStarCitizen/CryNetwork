@@ -1,5 +1,6 @@
 #include "StdAfx.h"
 #include "CET_ReplicationModel.h"
+#include <CryNetwork/IShardSupervisorService.h>
 
 #include <utility>
 #include <vector>
@@ -182,7 +183,7 @@ CigResult<IContextEstablishTask::EResult, SDisconnectionInfo> CCET_ConnectToMesh
 		CRY_ASSERT(pShardSupervisor != nullptr);
 
 		SOutgoingConnectionParams connParams;
-		pShardSupervisor->GetOutgoingConnectionParams(connParams);
+		pShardSupervisor->GetOutgoingConnectionParameters(connParams);
 
 		IGameFramework* pGameFramework = gEnv->pGame->GetIGameFramework();
 		INetNub* pServerNub = pGameFramework->GetServerNetNub_Deprecated();
@@ -217,7 +218,7 @@ CigResult<IContextEstablishTask::EResult, SDisconnectionInfo> CCET_SetupTerritor
 	}
 	else if (m_pModel->m_pTerritoryManager != nullptr)
 	{
-		isEmpty = m_pModel->m_pTerritoryManager->IsEmpty();
+		isEmpty = !m_pModel->m_pTerritoryManager->IsSetupFinished();
 	}
 	else
 	{
@@ -258,7 +259,7 @@ CigResult<IContextEstablishTask::EResult, SDisconnectionInfo> CCET_ShardLoaded::
 		IShardSupervisorService* pShardSupervisor = pServicesInternal->GetShardSupervisorService();
 		if (pShardSupervisor != nullptr)
 		{
-			pShardSupervisor->NotifyLoadingComplete(false);
+			pShardSupervisor->SetLoading(false);
 		}
 	}
 

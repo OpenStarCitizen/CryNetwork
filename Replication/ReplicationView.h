@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -21,7 +22,7 @@
 #include "Replication/ReplicationDefs.h"
 
 class CReplicatedEntityView;
-struct IReplicationModel;
+class IReplicationModel;
 
 class CReplicationView : public IReplicationView
 {
@@ -49,6 +50,7 @@ public:
 	virtual EntityId GetClientPlayerEntityId() const override;
 	virtual const SDebugServerInfo& GetDebugServerInfo() const override;
 	virtual const char* GetProcessName() const override;
+	float GetStreamingBias(const SLoadCostReport& report) const override;
 	virtual CigResult<EContextEstablisherTickResult, SDisconnectionInfo> TickEstablisher() override;
 	virtual bool IsReadyForAuthority(CigPODWeakPtr<const CReplicatedEntity> pRepEnt) const override;
 	virtual void OnModelChangedState(EContextViewState state) override;
@@ -60,7 +62,6 @@ public:
 	virtual void SendForceRebindEntity(EntityId entityId) override;
 	virtual void SendDebugServerInfo(const SDebugServerInfo& info) override;
 	virtual void SendDebugAuthorityChangeInfo(const eastl::string_view& info) override;
-	virtual void SendLoadBalancingCost(float cost) override;
 	virtual void SendReleasePlayerFromShard(EntityId entityId, const SDisconnectionInfo& info, const std::vector<SStowRequest>& stowRequests) override;
 	virtual bool Bind(const eastl::span<CigPODWeakPtr<const CReplicatedEntity>>& entitiesToBind) override;
 	virtual bool Bind(const std::vector<eastl::span<CigPODWeakPtr<const CReplicatedEntity>>, TempAllocator<eastl::span<CigPODWeakPtr<const CReplicatedEntity>>>>& batches) override;
@@ -147,6 +148,8 @@ protected:
 
 	using TRepEntViewPtrList = cig::phmap_adapter::flat_hash_map<EntityId, CigPODWeakPtr<CReplicatedEntityView>, SMurmurHash3Finalizer, cig::equal_to<EntityId>, eastl::allocator>;
 
+	friend class CReplicatedEntityView;
+	uint32_t m_fullyBoundCount = 0;
 	TRepEntViewPtrList m_repEntViewPtrList;
 	const SConnectionId m_connectionId;
 	const CryStringT<char> m_name;
@@ -158,5 +161,5 @@ protected:
 	eastl::vector_set<CryGUID, cig::less<CryGUID>, eastl::allocator, eastl::vector<CryGUID, eastl::allocator>> m_ownedBubbleIds;
 	uint64_t m_streamablesBoundCount;
 	IReplicationModel* m_pReplicationModel;
-	unsigned int m_schedulerPhaseMask;
+	std::atomic<unsigned int> m_schedulerPhaseMask;
 };

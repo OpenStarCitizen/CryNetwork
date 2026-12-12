@@ -1,100 +1,101 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
-#include <CryMath/Cry_Math.h>
-
-template <typename TCoord = double>
+template<typename TCoord = double>
 class COctahedralTileGrid
 {
 public:
-	explicit COctahedralTileGrid(uint32_t resolution = 1u)
-		: m_resolution(resolution > 0u ? resolution : 1u)
+	explicit COctahedralTileGrid(uint32_t subdivisions = 0)
+		: m_subdivisions(std::min(subdivisions, 14u))
 	{
 	}
 
-	void SetResolution(uint32_t resolution)
-	{
-		m_resolution = resolution > 0u ? resolution : 1u;
-	}
+	uint32_t GetSubdivisions() const { return m_subdivisions; }
+	uint32_t GetResolution() const { return 2u << m_subdivisions; }
+	uint32_t GetTileCount() const { return 8u << (2 * m_subdivisions); }
 
-	uint32_t GetResolution() const
+	template<typename TVector>
+	uint32_t GetTileIndex(const TVector& direction) const
 	{
-		return m_resolution;
-	}
-
-	uint32_t GetTileCount() const
-	{
-		return m_resolution * m_resolution;
-	}
-
-	static Vec2_tpl<TCoord> EncodeDirection(const Vec3_tpl<TCoord>& direction)
-	{
-		const TCoord absSum = std::abs(direction.x) + std::abs(direction.y) + std::abs(direction.z);
-		if (absSum <= static_cast<TCoord>(0))
+		const TCoord sum = std::abs(direction[0]) + std::abs(direction[1]) + std::abs(direction[2]);
+		if (sum < TCoord(0.0001))
 		{
-			return Vec2_tpl<TCoord>(static_cast<TCoord>(0.5), static_cast<TCoord>(0.5));
+			return 0;
 		}
 
-		TCoord octX = direction.x / absSum;
-		TCoord octY = direction.y / absSum;
-		if (direction.z < static_cast<TCoord>(0))
+		const TCoord inverse = TCoord(1) / sum;
+		TCoord x = direction[0] * inverse;
+		TCoord y = direction[1] * inverse;
+		if (direction[2] < 0)
 		{
-			const TCoord foldedX = (static_cast<TCoord>(1) - std::abs(octY)) * (octX >= static_cast<TCoord>(0) ? static_cast<TCoord>(1) : static_cast<TCoord>(-1));
-			const TCoord foldedY = (static_cast<TCoord>(1) - std::abs(octX)) * (octY >= static_cast<TCoord>(0) ? static_cast<TCoord>(1) : static_cast<TCoord>(-1));
-			octX = foldedX;
-			octY = foldedY;
+			const TCoord originalX = x;
+			x = (1 - std::abs(y)) * (x >= 0 ? 1 : -1);
+			y = (1 - std::abs(originalX)) * (y >= 0 ? 1 : -1);
 		}
 
-		return Vec2_tpl<TCoord>(
-			octX * static_cast<TCoord>(0.5) + static_cast<TCoord>(0.5),
-			octY * static_cast<TCoord>(0.5) + static_cast<TCoord>(0.5));
+		const uint32_t resolution = GetResolution();
+		const TCoord half = TCoord(resolution) * TCoord(0.5);
+		x = (x + 1) * half;
+		y = (y + 1) * half;
+		const uint32_t column = std::min(static_cast<uint32_t>(x), resolution - 1);
+		const uint32_t row = std::min(static_cast<uint32_t>(y), resolution - 1);
+		const TCoord u = x - column;
+		const TCoord v = y - row;
+		const bool opposite = (x >= half) != (y >= half);
+		const bool second = opposite ? v > u : u + v > 1;
+		return (Spread(column) << 1) | (Spread(row) << 2) | static_cast<uint32_t>(second);
 	}
 
-	static Vec3_tpl<TCoord> DecodeDirection(const Vec2_tpl<TCoord>& uv)
+	static uint32_t Child(uint32_t tile, uint32_t depth, uint32_t ordinal)
 	{
-		const TCoord octX = uv.x * static_cast<TCoord>(2) - static_cast<TCoord>(1);
-		const TCoord octY = uv.y * static_cast<TCoord>(2) - static_cast<TCoord>(1);
-		Vec3_tpl<TCoord> dir(
-			octX,
-			octY,
-			static_cast<TCoord>(1) - std::abs(octX) - std::abs(octY));
+		static const uint8_t offsets[4][4] = { {0, 1, 2, 4}, {3, 5, 6, 7}, {0, 2, 3, 6}, {1, 4, 5, 7} };
+		const uint32_t quadrant = tile >> (2 * depth + 1);
+		const uint32_t opposite = (quadrant ^ (quadrant >> 1)) & 1;
+		return ((tile & ~1u) << 2) | offsets[2 * opposite + (tile & 1)][ordinal];
+	}
 
-		if (dir.z < static_cast<TCoord>(0))
+	static uint32_t Parent(uint32_t tile, uint32_t depth)
+	{
+		const uint32_t base = (tile >> 2) & ~1u;
+		for (uint32_t child = 0; child < 4; ++child)
 		{
-			const TCoord oldX = dir.x;
-			dir.x = (static_cast<TCoord>(1) - std::abs(dir.y)) * (oldX >= static_cast<TCoord>(0) ? static_cast<TCoord>(1) : static_cast<TCoord>(-1));
-			dir.y = (static_cast<TCoord>(1) - std::abs(oldX)) * (dir.y >= static_cast<TCoord>(0) ? static_cast<TCoord>(1) : static_cast<TCoord>(-1));
+			if (Child(base, depth - 1, child) == tile)
+			{
+				return base;
+			}
 		}
-
-		dir.Normalize();
-		return dir;
+		return base | 1;
 	}
 
-	uint32_t GetTileIndex(const Vec3_tpl<TCoord>& direction) const
+	std::vector<uint32_t> GetTilePath(uint32_t tile) const
 	{
-		const Vec2_tpl<TCoord> uv = EncodeDirection(direction);
-		const uint32_t maxCoord = m_resolution - 1u;
-		const TCoord scaledX = std::clamp(uv.x, static_cast<TCoord>(0), static_cast<TCoord>(1)) * static_cast<TCoord>(m_resolution);
-		const TCoord scaledY = std::clamp(uv.y, static_cast<TCoord>(0), static_cast<TCoord>(1)) * static_cast<TCoord>(m_resolution);
-		const uint32_t tileX = std::min(static_cast<uint32_t>(scaledX), maxCoord);
-		const uint32_t tileY = std::min(static_cast<uint32_t>(scaledY), maxCoord);
-		return tileY * m_resolution + tileX;
-	}
-
-	Vec3_tpl<TCoord> GetTileCenterDirection(uint32_t tileIndex) const
-	{
-		const uint32_t tileX = tileIndex % m_resolution;
-		const uint32_t tileY = tileIndex / m_resolution;
-		const TCoord invResolution = static_cast<TCoord>(1) / static_cast<TCoord>(m_resolution);
-		const Vec2_tpl<TCoord> uv(
-			(static_cast<TCoord>(tileX) + static_cast<TCoord>(0.5)) * invResolution,
-			(static_cast<TCoord>(tileY) + static_cast<TCoord>(0.5)) * invResolution);
-		return DecodeDirection(uv);
+		std::vector<uint32_t> path(m_subdivisions + 1);
+		for (uint32_t depth = m_subdivisions; depth > 0; --depth)
+		{
+			const uint32_t parent = Parent(tile, depth);
+			while (Child(parent, depth - 1, path[depth]) != tile)
+			{
+				++path[depth];
+			}
+			tile = parent;
+		}
+		path[0] = tile;
+		return path;
 	}
 
 private:
-	uint32_t m_resolution;
+	static uint32_t Spread(uint32_t bits)
+	{
+		bits = (bits | (bits << 8)) & 0x00FF00FFu;
+		bits = (bits | (bits << 4)) & 0x0F0F0F0Fu;
+		bits = (bits | (bits << 2)) & 0x33333333u;
+		return (bits | (bits << 1)) & 0x55555555u;
+	}
+
+	uint32_t m_subdivisions;
 };

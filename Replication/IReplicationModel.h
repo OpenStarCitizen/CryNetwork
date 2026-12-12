@@ -117,7 +117,6 @@ public:
 	virtual void RecvGameNetMsgToClient(const SNetworkNodeId& fromNodeId, CSerializedStreamReader& reader) = 0;
 	virtual void RecvGameNetMsgBroadcast(const SNetworkNodeId& fromNodeId, CSerializedStreamReader& reader) = 0;
 	virtual void RecvReleasePlayerFromShard(EntityId playerId, SDisconnectionInfo&& disconnection, const eastl::span<SStowRequest>& stowRequests) = 0;
-	virtual void RecvLoadBalancingScore(std::shared_ptr<IReplicationView> pSourceView, float loadBalancingScore) = 0;
 	virtual std::weak_ptr<IReplicationView> SendLocationResolutionRequest(const SSpawnResolutionRequest& requestData) = 0;
 	virtual void AssignAuthorityPostBind(std::shared_ptr<IReplicationView> pSourceView, CigPODWeakPtr<const CReplicatedEntity> pReplicationRoot) = 0;
 	virtual void Create(eastl::vector<CigPODWeakPtr<CReplicatedEntity>>& entities, const SInventoryId& inventoryId) = 0;

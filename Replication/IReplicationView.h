@@ -16,6 +16,7 @@ struct SDebugServerInfo;
 struct SDisconnectionInfo;
 struct SEntityTeleportParams;
 struct SEntityTeleportResult;
+struct SLoadCostReport;
 struct SNetworkNodeId;
 struct SRemoteMethodCall;
 struct SSpawnResolutionRequest;
@@ -44,6 +45,7 @@ struct IReplicationView : public std::enable_shared_from_this<IReplicationView>
 	virtual EntityId GetClientPlayerEntityId() const = 0;
 	virtual const SDebugServerInfo& GetDebugServerInfo() const = 0;
 	virtual const char* GetProcessName() const = 0;
+	virtual float GetStreamingBias(const SLoadCostReport& report) const = 0;
 	virtual CigResult<EContextEstablisherTickResult, SDisconnectionInfo> TickEstablisher() = 0;
 	virtual bool IsReadyForAuthority(CigPODWeakPtr<const CReplicatedEntity> pRepEnt) const = 0;
 	virtual void OnModelChangedState(EContextViewState state) = 0;
@@ -55,7 +57,6 @@ struct IReplicationView : public std::enable_shared_from_this<IReplicationView>
 	virtual void SendForceRebindEntity(EntityId entityId) = 0;
 	virtual void SendDebugServerInfo(const SDebugServerInfo& info) = 0;
 	virtual void SendDebugAuthorityChangeInfo(const eastl::string_view& info) = 0;
-	virtual void SendLoadBalancingCost(float cost) = 0;
 	virtual void SendReleasePlayerFromShard(EntityId entityId, const SDisconnectionInfo& info, const std::vector<SStowRequest>& stowRequests) = 0;
 	virtual bool Bind(const eastl::span<CigPODWeakPtr<const CReplicatedEntity>>& entities) = 0;
 	virtual bool Bind(const std::vector<eastl::span<CigPODWeakPtr<const CReplicatedEntity>>, TempAllocator<eastl::span<CigPODWeakPtr<const CReplicatedEntity>>>>& batches) = 0;

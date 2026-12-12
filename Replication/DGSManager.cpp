@@ -2,946 +2,594 @@
 #include "Replication/DGSManager.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <deque>
 #include <limits>
+#include <map>
+#include <memory>
+#include <string>
 #include <utility>
 #include <EASTL/vector.h>
 #include <CigTrace.h>
-#include <ICigServices.h>
+#include <CryNetwork/IShardSupervisorService.h>
+#include <CryNetwork/LayoutChecks/IShardSupervisorService.h>
+#include <CryTimeValue.h>
 #include <ICigStartupConfig.h>
 #include <ISystem.h>
 #include <ITimer.h>
-#include <Profiling/CigProfile.Collecting.h>
 #include <StartupConfig/CigStartupConfig.h>
 #include "Replication/IReplicationView.h"
-
-struct SDGSManagerConfig : public StartupConfig::IConfig
-{
-private:
-	friend struct StartupConfig::SAutoRegisterConfig<SDGSManagerConfig>;
-	friend class ICigStartupConfig;
-
-	explicit SDGSManagerConfig(StartupConfig::IConfigManager* pManager);
-
-public:
-	StartupConfig::SValue<int> assign_when_all_dgs_connected;
-	StartupConfig::SValue<int> prioritize_unused;
-	StartupConfig::SValue<float> dgs_retrieval_retries;
-	StartupConfig::SValue<int> fleet_min;
-	StartupConfig::SValue<int> fleet_max;
-	StartupConfig::SValue<int> unused_min;
-	StartupConfig::SValue<int> unused_max;
-	StartupConfig::SValue<float> unused_timeout;
-	StartupConfig::SValue<float> restart_days;
-	StartupConfig::SValue<float> underloaded_enter;
-	StartupConfig::SValue<float> underloaded_leave;
-	StartupConfig::SValue<float> full_leave;
-	StartupConfig::SValue<float> full_enter;
-	StartupConfig::SValue<float> overloaded_leave;
-	StartupConfig::SValue<float> overloaded_enter;
-	StartupConfig::SValue<float> balance_tolerance;
-};
+#include "Replication/Structs/SDGSManagerConfig.h"
 
 SDGSManagerConfig::SDGSManagerConfig(StartupConfig::IConfigManager* pManager)
 	: StartupConfig::IConfig(pManager, "net_rl", "dgs_manager", "DGS Manager settings")
-	, assign_when_all_dgs_connected(this, "assign_when_all_dgs_connected", 0)
-	, prioritize_unused(this, "prioritize_unused", 0)
-	, dgs_retrieval_retries(this, "dgs_retrieval_retries", 5.0f)
-	, fleet_min(this, "fleet_min", 1)
-	, fleet_max(this, "fleet_max", 100)
-	, unused_min(this, "unused_min", 1)
-	, unused_max(this, "unused_max", 10)
-	, unused_timeout(this, "unused_timeout", 300.0f)
-	, restart_days(this, "restart_days", 0.0f)
-	, underloaded_enter(this, "underloaded_enter", 0.1f)
-	, underloaded_leave(this, "underloaded_leave", 0.2f)
-	, full_leave(this, "full_leave", 0.85f)
-	, full_enter(this, "full_enter", 0.9f)
-	, overloaded_leave(this, "overloaded_leave", 0.95f)
-	, overloaded_enter(this, "overloaded_enter", 1.0f)
-	, balance_tolerance(this, "balance_tolerance", 0.01f)
+	, dgs_retrieval_retries(this, "dgs_retrieval_retries", SDGSFleetSettings{}.dgs_retrieval_retries)
+	, fleet_min(this, "fleet_min", SDGSFleetSettings{}.fleet_min)
+	, fleet_max(this, "fleet_max", SDGSFleetSettings{}.fleet_max)
+	, unused_min(this, "unused_min", SDGSFleetSettings{}.unused_min)
+	, unused_max(this, "unused_max", SDGSFleetSettings{}.unused_max)
+	, unused_timeout(this, "unused_timeout", SDGSFleetSettings{}.unused_timeout)
+	, restart_days(this, "restart_days", SDGSFleetSettings{}.restart_days)
+	, underloaded_enter(this, "underloaded_enter", SDGSFleetSettings{}.underloaded_enter)
+	, underloaded_leave(this, "underloaded_leave", SDGSFleetSettings{}.underloaded_leave)
+	, full_leave(this, "full_leave", SDGSFleetSettings{}.full_leave)
+	, full_enter(this, "full_enter", SDGSFleetSettings{}.full_enter)
+	, overloaded_leave(this, "overloaded_leave", SDGSFleetSettings{}.overloaded_leave)
+	, overloaded_enter(this, "overloaded_enter", SDGSFleetSettings{}.overloaded_enter)
+	, balance_tolerance(this, "balance_tolerance", SDGSFleetSettings{}.balance_tolerance)
+	, growth_delay(this, "growth_delay", SDGSFleetSettings{}.growth_delay)
+	, growth_by_overflow(this, "growth_by_overflow", SDGSFleetSettings{}.growth_by_overflow)
+	, unused_prefer_oldest(this, "unused_prefer_oldest", SDGSFleetSettings{}.unused_prefer_oldest)
+	, claim_overload_protection_ceiling(this, "claim_overload_protection_ceiling", SDGSFleetSettings{}.claim_overload_protection_ceiling)
+	, claim_overload_protection_override(this, "claim_overload_protection_override", SDGSFleetSettings{}.claim_overload_protection_override)
+	, allow_claim_exclusivity(this, "allow_claim_exclusivity", SDGSFleetSettings{}.allow_claim_exclusivity)
+	, fresh_dgs_mode(this, "fresh_dgs_mode", SDGSFleetSettings{}.fresh_dgs_mode)
 {
+}
+
+SDGSFleetSettings SDGSManagerConfig::Read() const
+{
+	return {
+		dgs_retrieval_retries.m_value, fleet_min.m_value, fleet_max.m_value,
+		unused_min.m_value, unused_max.m_value, unused_timeout.m_value, restart_days.m_value,
+		underloaded_enter.m_value, underloaded_leave.m_value, full_leave.m_value, full_enter.m_value,
+		overloaded_leave.m_value, overloaded_enter.m_value, balance_tolerance.m_value,
+		growth_delay.m_value, growth_by_overflow.m_value, unused_prefer_oldest.m_value,
+		claim_overload_protection_ceiling.m_value, claim_overload_protection_override.m_value,
+		allow_claim_exclusivity.m_value, fresh_dgs_mode.m_value
+	};
 }
 
 StartupConfig::SAutoRegisterConfig<SDGSManagerConfig> g_AutoRegConfigSDGSManagerConfig;
 
-const CDGSManager::EDGSState CDGSManager::s_transistionTable[CDGSManager::eDS_COUNT][CDGSManager::eS_COUNT] =
+CDGSManager::CDGSManager(bool enableMetrics)
+	: m_config(gEnv->pStartupConfig->GetConfig<SDGSManagerConfig>())
+	, m_enableMetrics(enableMetrics)
 {
-	{ eDS_Invalid, eDS_Invalid, eDS_Invalid, eDS_Invalid, eDS_Invalid, eDS_Invalid, eDS_Invalid },
-	{ eDS_Unused, eDS_Invalid, eDS_Invalid, eDS_Invalid, eDS_Invalid, eDS_Invalid, eDS_Retiring },
-	{ eDS_Invalid, eDS_Underloaded, eDS_Invalid, eDS_Invalid, eDS_Invalid, eDS_Invalid, eDS_Retiring },
-	{ eDS_Invalid, eDS_Invalid, eDS_Unused, eDS_Invalid, eDS_Invalid, eDS_Working, eDS_Retiring },
-	{ eDS_Invalid, eDS_Invalid, eDS_Unused, eDS_Invalid, eDS_Underloaded, eDS_Full, eDS_Retiring },
-	{ eDS_Invalid, eDS_Invalid, eDS_Unused, eDS_Invalid, eDS_Working, eDS_Overloaded, eDS_Retiring },
-	{ eDS_Invalid, eDS_Invalid, eDS_Unused, eDS_Invalid, eDS_Full, eDS_Invalid, eDS_Retiring },
-	{ eDS_Invalid, eDS_Invalid, eDS_Invalid, eDS_Invalid, eDS_Invalid, eDS_Invalid, eDS_Invalid },
-};
-
-const CDGSManager::EBehavior CDGSManager::s_behaviors[CDGSManager::eDS_COUNT] =
-{
-	EBehavior::Drain,
-	EBehavior::Drain,
-	EBehavior::Hold,
-	EBehavior::Hold,
-	EBehavior::Hold,
-	EBehavior::Drain,
-	EBehavior::Drain,
-	EBehavior::Drain,
-};
-
-void CDGSManager::SDGSData::Reset(uint16_t index)
-{
-	m_entries[index].m_pServerView.reset();
-	m_entries[index].m_confirmedScore = 0.0f;
-	m_entries[index].m_bias.store(0.0f);
-	m_entries[index].m_currentState = eDS_Invalid;
-	m_entries[index].m_startupTime.SetValue(0LL);
-}
-
-CDGSManager::CDGSManager()
-	: m_phase(EDGSPhase::Maintenance)
-	, m_config(&gEnv->pStartupConfig->GetConfig<SDGSManagerConfig>())
-	, m_timerScheduledCount(0)
-	, m_maxDGSCount(0)
-{
-	m_sortedListsDirtyFlags[0] = true;
-	for (size_t i = 1; i < eDS_COUNT; ++i)
-	{
-		m_sortedListsDirtyFlags[i] = false;
-	}
-
-	cigTrace(
-		static_cast<ESeverity>(5),
-		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110) },
-		"DGSManager Enabled",
-		"Initializing the DGS manager",
-		STraceScope::GetTraceId());
-
-	UpdateScalingProposal();
+	m_fleet.settings = m_config.Read();
+	RegisterLabelMetrics(m_fleet.labels.front());
+	m_fleet.UpdateRequiredUnits(gEnv->pTimer->GetAsyncTime().GetSecondsAsDouble());
+	cigTrace(static_cast<ESeverity>(5), { static_cast<ETraceTag>(220), static_cast<ETraceTag>(110) },
+		"DGSManager Enabled", "[DGSManager] Fleet limits: [$$, $$] (unused: [$$, $$], fresh mode: $$)",
+		STraceScope::GetTraceId(), m_fleet.settings.fleet_min, m_fleet.settings.fleet_max,
+		m_fleet.settings.Reserve(), m_fleet.settings.unused_max, m_fleet.settings.fresh_dgs_mode);
 }
 
 void CDGSManager::NetworkTick()
 {
 	AssertPhase(EDGSPhase::Maintenance);
+	m_fleet.settings = m_config.Read();
 	m_retiringTimer.Update();
+	FulfillClaims();
 	m_unusedTimer.Update();
-
-	bool needsProposalUpdate = false;
-	if (m_sortedListsDirtyFlags[eDS_Invalid])
+	const size_t unused = ShrinkUnusedToLimit(std::max(0, m_fleet.settings.unused_max), false);
+	const size_t minimum = m_fleet.settings.Reserve();
+	const CTimeValue now = gEnv->pTimer->GetAsyncTime();
+	if (unused > minimum && m_previousUnused <= minimum)
 	{
-		AssertPhase(EDGSPhase::Maintenance);
-		m_sortedListsDirtyFlags[eDS_Invalid] = false;
-		needsProposalUpdate = true;
-	}
-	if (m_sortedListsDirtyFlags[eDS_NotReady])
-	{
-		AssertPhase(EDGSPhase::Maintenance);
-		m_sortedListsDirtyFlags[eDS_NotReady] = false;
-		needsProposalUpdate = true;
-	}
-	if (m_sortedListsDirtyFlags[eDS_Unused])
-	{
-		AssertPhase(EDGSPhase::Maintenance);
-		SortListByLowestLoad(m_sortedLists[eDS_Unused]);
-		needsProposalUpdate = true;
-		m_sortedListsDirtyFlags[eDS_Unused] = false;
-	}
-	if (m_sortedListsDirtyFlags[eDS_Underloaded])
-	{
-		AssertPhase(EDGSPhase::Maintenance);
-		SortListByHighestLoad(m_sortedLists[eDS_Underloaded]);
-		needsProposalUpdate = true;
-		m_sortedListsDirtyFlags[eDS_Underloaded] = false;
-	}
-	if (m_sortedListsDirtyFlags[eDS_Working])
-	{
-		AssertPhase(EDGSPhase::Maintenance);
-		SortListByLowestLoad(m_sortedLists[eDS_Working]);
-		needsProposalUpdate = true;
-		m_sortedListsDirtyFlags[eDS_Working] = false;
-	}
-	if (m_sortedListsDirtyFlags[eDS_Full])
-	{
-		AssertPhase(EDGSPhase::Maintenance);
-		SortListByLowestLoad(m_sortedLists[eDS_Full]);
-		needsProposalUpdate = true;
-		m_sortedListsDirtyFlags[eDS_Full] = false;
-	}
-	if (m_sortedListsDirtyFlags[eDS_Overloaded])
-	{
-		AssertPhase(EDGSPhase::Maintenance);
-		SortListByLowestLoad(m_sortedLists[eDS_Overloaded]);
-		needsProposalUpdate = true;
-		m_sortedListsDirtyFlags[eDS_Overloaded] = false;
-	}
-	if (m_sortedListsDirtyFlags[eDS_Retiring])
-	{
-		AssertPhase(EDGSPhase::Maintenance);
-		m_sortedListsDirtyFlags[eDS_Retiring] = false;
-		UpdateScalingProposal();
-	}
-	else if (needsProposalUpdate)
-	{
-		UpdateScalingProposal();
-	}
-}
-
-CigOptionalErrorResult<SDisconnectionInfo> CDGSManager::OnDGSConnected(std::shared_ptr<IReplicationView> pServerView)
-{
-	AssertPhase(EDGSPhase::Maintenance);
-
-	if (pServerView == nullptr || pServerView->GetRemoteHostType() != EHostType::GameServer)
-	{
-		return CigOptionalErrorResult<SDisconnectionInfo>();
-	}
-
-	if (m_IdToIndex.size() >= static_cast<size_t>(m_config->fleet_max.m_value))
-	{
-		Remove(pServerView);
-		return SDisconnectionInfo(30072, "%s", "DGS count exceeds the configured maximum");
-	}
-
-	Add(pServerView);
-
-	const SConnectionId& connId = pServerView->GetConnectionId();
-	const uint16_t index = GetIndexForConnection(connId.GetIndex());
-	CRY_ASSERT(index != INVALID_INDEX);
-
-	cigTrace(
-		static_cast<ESeverity>(5),
-		{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110) },
-		"DGS Connected",
-		"name=$$ connection={$$, $$} node_id=$$ index=$$ state=$$",
-		STraceScope::GetTraceId(),
-		pServerView->GetProcessName(),
-		connId.GetIndex(),
-		connId.GetSalt(),
-		pServerView->GetRemoteNetworkNodeId().m_guid,
-		index,
-		static_cast<unsigned int>(GetDGSState(index)));
-
-	const CTimeValue restartDelay = CTimeValue(m_config->restart_days.m_value * 86400.0f);
-	if (restartDelay > CTimeValue(0LL))
-	{
-		const CTimeValue now = gEnv->pTimer->GetAsyncTime();
-		std::weak_ptr<IReplicationView> pWeakView = pServerView;
-		m_retiringTimer.AddTimer(now + restartDelay, [this, pWeakView](CTimeValue)
+		const uint64_t generation = ++m_timerScheduledCount;
+		m_unusedTimer.AddTimer(now + CTimeValue(m_fleet.settings.unused_timeout), [this, generation](CTimeValue)
 		{
-			if (std::shared_ptr<IReplicationView> pView = pWeakView.lock())
-			{
-				OnDGSRetired(pView);
-			}
+			if (generation == m_timerScheduledCount)
+				ShrinkUnusedToLimit(m_fleet.settings.Reserve(), true);
 		});
 	}
-
-	return CigOptionalErrorResult<SDisconnectionInfo>();
-}
-
-void CDGSManager::OnDGSDisconnected(std::shared_ptr<IReplicationView> pServerView)
-{
-	AssertPhase(EDGSPhase::Maintenance);
-	if (pServerView == nullptr || pServerView->GetRemoteHostType() != EHostType::GameServer)
-	{
-		return;
-	}
-
-	const SConnectionId& connId = pServerView->GetConnectionId();
-	const uint16_t index = GetIndexForConnection(connId.GetIndex());
-	if (index != INVALID_INDEX)
-	{
-		cigTrace(
-			static_cast<ESeverity>(5),
-			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110) },
-			"DGS Disconnected",
-			"name=$$ connection={$$, $$} node_id=$$ index=$$ state=$$",
-			STraceScope::GetTraceId(),
-			pServerView->GetProcessName(),
-			connId.GetIndex(),
-			connId.GetSalt(),
-			pServerView->GetRemoteNetworkNodeId().m_guid,
-			index,
-			static_cast<unsigned int>(GetDGSState(index)));
-	}
-
-	Remove(pServerView);
+	m_previousUnused = unused;
+	m_fleet.UpdateRequiredUnits(now.GetSecondsAsDouble());
 	UpdateScalingProposal();
+	UpdateMetrics();
 }
 
-CigOptionalErrorResult<SDisconnectionInfo> CDGSManager::OnDGSReadyForWork(std::shared_ptr<IReplicationView> pServerView)
+CigOptionalErrorResult<SDisconnectionInfo> CDGSManager::OnDGSConnected(std::shared_ptr<IReplicationView> view)
 {
 	AssertPhase(EDGSPhase::Maintenance);
-	if (pServerView->GetRemoteHostType() != EHostType::GameServer)
+	if (!view || view->GetRemoteHostType() != EHostType::GameServer)
+		return {};
+	const char* name = view->GetUnitClaimLabel();
+	const size_t label = m_fleet.FindLabel(name ? name : "");
+	if (!m_fleet.CanAdmit(label))
 	{
-		CRY_ASSERT_MESSAGE(false, "Should only be called for remote game servers");
-		return CigOptionalErrorResult<SDisconnectionInfo>();
+		const SDGSLabel* demand = label < m_fleet.labels.size() ? &m_fleet.labels[label] : nullptr;
+		return SDisconnectionInfo(30072, "[DGSManager] Surplus DGS for claim label '%s' (%u/%u)", name ? name : "",
+			demand ? static_cast<unsigned int>(demand->connected) : 0u, demand ? static_cast<unsigned int>(demand->required) : 0u);
 	}
-
-	const uint16_t index = GetIndexForConnection(pServerView->GetConnectionId().GetIndex());
-	if (index == INVALID_INDEX)
+	const SConnectionId& connection = view->GetConnectionId();
+	CRY_ASSERT(GetIndexForConnection(connection.GetIndex()) == UINT16_MAX);
+	uint16_t index;
+	if (m_free.empty())
 	{
-		CRY_ASSERT_MESSAGE(false, "Unknown DGS signaled as Ready for Work");
-		return CigOptionalErrorResult<SDisconnectionInfo>();
+		CRY_ASSERT(m_fleet.workers.size() < UINT16_MAX);
+		index = static_cast<uint16_t>(m_fleet.workers.size());
+		m_fleet.workers.emplace_back();
 	}
-
-	CRY_ASSERT(GetDGSState(index) == eDS_NotReady);
-	return OnDGSUnused(pServerView);
+	else
+	{
+		index = m_free.back();
+		m_free.pop_back();
+	}
+	const CTimeValue now = gEnv->pTimer->GetAsyncTime();
+	SDGSEntry& worker = m_fleet.workers[index];
+	worker.view = view;
+	worker.connection = connection.GetIndex();
+	worker.label = label;
+	TransitionDGSToState(index, EDGSState::NotReady);
+	worker.startupTime = now.GetSecondsAsDouble();
+	worker.lastBind = 0;
+	worker.lastEmpty = 0;
+	worker.empty = true;
+	worker.confirmed = {};
+	worker.bias.store({});
+	m_connections.emplace(worker.connection, index);
+	++m_fleet.labels[label].connected;
+	cigTrace(static_cast<ESeverity>(5), { static_cast<ETraceTag>(220), static_cast<ETraceTag>(110) },
+		"DGS Connected", "name=$$ connection={$$, $$} node_id=$$ index=$$ state=$$",
+		STraceScope::GetTraceId(), view->GetProcessName(), connection.GetIndex(), connection.GetSalt(),
+		view->GetRemoteNetworkNodeId().m_guid, index, static_cast<unsigned int>(worker.state.load()));
+	const CTimeValue delay(m_fleet.settings.restart_days * 86400.0f);
+	if (delay > CTimeValue(0LL))
+	{
+		const std::weak_ptr<IReplicationView> weakView = view;
+		m_retiringTimer.AddTimer(now + delay, [this, weakView](CTimeValue)
+		{
+			if (std::shared_ptr<IReplicationView> retiring = weakView.lock())
+				OnDGSRetired(retiring);
+		});
+	}
+	return {};
 }
 
-void CDGSManager::OnDGSRetired(std::shared_ptr<IReplicationView> pView)
+void CDGSManager::OnDGSDisconnected(std::shared_ptr<IReplicationView> view)
 {
 	AssertPhase(EDGSPhase::Maintenance);
-	if (pView->GetRemoteHostType() != EHostType::GameServer)
-	{
-		CRY_ASSERT_MESSAGE(false, "Should only be called for remote game servers");
+	const uint16_t index = GetIndexForView(view);
+	if (index == UINT16_MAX)
 		return;
-	}
-
-	const uint16_t index = GetIndexForConnection(pView->GetConnectionId().GetIndex());
-	if (index == INVALID_INDEX)
-	{
-		CRY_ASSERT_MESSAGE(false, "Unknown DGS requested to be retired");
-		return;
-	}
-
-	const EDGSState currentState = GetDGSState(index);
-	CRY_ASSERT(currentState != eDS_Retiring);
-
-	EDGSState nextState = s_transistionTable[currentState][eS_Retire];
-	if (nextState == eDS_Invalid)
-	{
-		CRY_ASSERT_MESSAGE(false, "Undefined transition between two DGS states");
-		nextState = currentState;
-	}
-
-	TransitionDGSToState(index, nextState);
-	UpdateScalingProposal();
-
-	if (currentState <= eDS_Unused)
-	{
-		Disconnect(std::move(pView), SDisconnectionInfo(30075, "Retired DGS"));
-	}
+	const SConnectionId& connection = view->GetConnectionId();
+	cigTrace(static_cast<ESeverity>(5), { static_cast<ETraceTag>(220), static_cast<ETraceTag>(110) },
+		"DGS Disconnected", "name=$$ connection={$$, $$} node_id=$$ index=$$ state=$$",
+		STraceScope::GetTraceId(), view->GetProcessName(), connection.GetIndex(), connection.GetSalt(),
+		view->GetRemoteNetworkNodeId().m_guid, index, static_cast<unsigned int>(m_fleet.workers[index].state.load()));
+	Remove(index);
 }
 
-CigOptionalErrorResult<SDisconnectionInfo> CDGSManager::OnDGSUnused(std::shared_ptr<IReplicationView> pServerView)
+CigOptionalErrorResult<SDisconnectionInfo> CDGSManager::OnDGSReadyForWork(std::shared_ptr<IReplicationView> view)
 {
 	AssertPhase(EDGSPhase::Maintenance);
-	if (pServerView->GetRemoteHostType() != EHostType::GameServer)
+	const uint16_t index = GetIndexForView(view);
+	if (index == UINT16_MAX)
+		return {};
+	if (m_fleet.workers[index].state != EDGSState::NotReady)
 	{
-		CRY_ASSERT_MESSAGE(false, "Should only be called for remote game servers");
-		return CigOptionalErrorResult<SDisconnectionInfo>();
+		CRY_ASSERT_MESSAGE(false, "[DGSManager] DGS already reported ready for work");
+		return {};
 	}
+	TransitionToUnused(index);
+	return {};
+}
 
-	const uint16_t index = GetIndexForConnection(pServerView->GetConnectionId().GetIndex());
-	if (index == INVALID_INDEX)
-	{
-		CRY_ASSERT_MESSAGE(false, "Unknown DGS signaled as Unused");
-		return CigOptionalErrorResult<SDisconnectionInfo>();
-	}
+void CDGSManager::OnDGSUsed(std::shared_ptr<IReplicationView> view)
+{
+	AssertPhase(EDGSPhase::Maintenance);
+	const uint16_t index = GetIndexForView(view);
+	if (index == UINT16_MAX)
+		return;
+	SDGSEntry& worker = m_fleet.workers[index];
+	worker.empty = false;
+	worker.lastBind = ++m_fleet.event;
+	if (worker.state == EDGSState::Unused)
+		TransitionDGSToState(index, EDGSState::Working);
+}
 
-	if (GetDGSState(index) == eDS_Retiring)
+CigOptionalErrorResult<SDisconnectionInfo> CDGSManager::OnDGSUnused(std::shared_ptr<IReplicationView> view)
+{
+	AssertPhase(EDGSPhase::Maintenance);
+	const uint16_t index = GetIndexForView(view);
+	if (index == UINT16_MAX)
+		return {};
+	SDGSEntry& worker = m_fleet.workers[index];
+	worker.empty = true;
+	if (worker.state == EDGSState::Retiring)
 	{
-		Remove(pServerView);
+		Remove(index);
 		return SDisconnectionInfo(30075, "%s", "Retired DGS");
 	}
+	if (worker.state > EDGSState::Unused && worker.bias.load().reserved <= 0.0f)
+		TransitionToUnused(index);
+	return {};
+}
 
-	const size_t oldUnusedCount = m_sortedLists[eDS_Unused].size();
-	CRY_ASSERT(GetDGSState(index) != eDS_Unused);
-	TransitionDGSToState(index, eDS_Unused);
-
-	const size_t newUnusedCount = m_sortedLists[eDS_Unused].size();
-	CigOptionalErrorResult<SDisconnectionInfo> result;
-
-	if (newUnusedCount > static_cast<size_t>(m_config->unused_max.m_value))
+void CDGSManager::OnDGSRetired(std::shared_ptr<IReplicationView> view)
+{
+	AssertPhase(EDGSPhase::Maintenance);
+	const uint16_t index = GetIndexForView(view);
+	if (index == UINT16_MAX)
+		return;
+	m_fleet.EvictBoundClaims(index);
+	TransitionDGSToState(index, EDGSState::Retiring);
+	if (m_fleet.workers[index].empty)
 	{
-		const uint16_t victimIndex = m_sortedLists[eDS_Unused].back();
-		if (std::shared_ptr<IReplicationView> pVictimView = GetDGSView(victimIndex).lock())
+		Remove(index);
+		view->Disconnect(SDisconnectionInfo(30075, "%s", "Retired DGS"));
+	}
+}
+
+size_t CDGSManager::ShrinkUnusedToLimit(size_t limit, bool timeout)
+{
+	size_t unused = 0;
+	size_t ready = 0;
+	for (const SDGSEntry& worker : m_fleet.workers)
+	{
+		if (worker.Ready())
+			++ready;
+		if (worker.state == EDGSState::Unused)
+			++unused;
+	}
+	const size_t floor = m_fleet.settings.Floor();
+	while (unused > limit && ready > floor)
+	{
+		const uint16_t index = m_fleet.FindUnusedWorker();
+		const std::shared_ptr<IReplicationView> view = m_fleet.workers[index].view.lock();
+		Remove(index);
+		--unused;
+		--ready;
+		if (view)
 		{
-			SDisconnectionInfo info(30074, "%s", "Unused DGS over the maximum allowed amount");
-			if (pVictimView == pServerView)
-			{
-				Remove(pVictimView);
-				result = std::move(info);
-			}
+			if (timeout)
+				view->Disconnect(SDisconnectionInfo(30073, "%s", "Unused DGS timeout"));
 			else
-			{
-				Disconnect(pVictimView, std::move(info));
-			}
+				view->Disconnect(SDisconnectionInfo(30074, "%s", "Unused DGS over the maximum allowed amount"));
 		}
 	}
-
-	const size_t unusedMin = static_cast<size_t>(m_config->unused_min.m_value);
-	if (newUnusedCount > unusedMin && oldUnusedCount <= unusedMin)
-	{
-		const CTimeValue delay = CTimeValue(m_config->unused_timeout.m_value);
-		const CTimeValue now = gEnv->pTimer->GetAsyncTime();
-		const uint64_t scheduledCount = ++m_timerScheduledCount;
-
-		m_unusedTimer.AddTimer(now + delay, [this, scheduledCount](CTimeValue)
-		{
-			if (m_sortedLists[eDS_Unused].size() > static_cast<size_t>(m_config->unused_min.m_value) &&
-				scheduledCount == m_timerScheduledCount)
-			{
-				while (m_sortedLists[eDS_Unused].size() > static_cast<size_t>(m_config->unused_min.m_value))
-				{
-					const uint16_t victimIndex = m_sortedLists[eDS_Unused].back();
-					SDisconnectionInfo info(30073, "Unused DGS timeout");
-					if (std::shared_ptr<IReplicationView> pVictimView = GetDGSView(victimIndex).lock())
-					{
-						Disconnect(pVictimView, std::move(info));
-					}
-					else
-					{
-						break;
-					}
-				}
-			}
-		});
-	}
-
-	return result;
+	return unused;
 }
 
-void CDGSManager::Add(std::shared_ptr<IReplicationView> pServerView)
+void CDGSManager::Remove(uint16_t index)
+{
+	SDGSEntry& worker = m_fleet.workers[index];
+	m_fleet.EvictBoundClaims(index);
+	--m_fleet.labels[worker.label].connected;
+	m_connections.erase(worker.connection);
+	worker.view.reset();
+	TransitionDGSToState(index, EDGSState::Invalid);
+	m_free.push_back(index);
+}
+
+uint16_t CDGSManager::GetIndexForConnection(unsigned int connection) const
+{
+	const std::unordered_map<unsigned int, uint16_t>::const_iterator it = m_connections.find(connection);
+	return it == m_connections.end() ? UINT16_MAX : it->second;
+}
+
+uint16_t CDGSManager::GetIndexForView(const std::shared_ptr<IReplicationView>& view) const
+{
+	if (!view || view->GetRemoteHostType() != EHostType::GameServer)
+		return UINT16_MAX;
+	const uint16_t index = GetIndexForConnection(view->GetConnectionId().GetIndex());
+	if (index != UINT16_MAX && m_fleet.workers[index].view.lock() != view)
+		return UINT16_MAX;
+	return index;
+}
+
+void CDGSManager::TransitionToUnused(uint16_t index)
+{
+	TransitionDGSToState(index, EDGSState::Unused);
+	m_fleet.workers[index].lastEmpty = ++m_fleet.event;
+}
+
+void CDGSManager::TransitionDGSToState(uint16_t index, EDGSState state)
 {
 	AssertPhase(EDGSPhase::Maintenance);
-	if (pServerView == nullptr)
-	{
+	SDGSEntry& worker = m_fleet.workers[index];
+	const EDGSState previous = worker.state.load();
+	if (state == previous)
 		return;
-	}
-
-	const SConnectionId connId = pServerView->GetConnectionId();
-	if (GetIndexForConnection(connId.GetIndex()) != INVALID_INDEX)
+	worker.state.store(state);
+	m_fleet.labels[worker.label].Transition(previous, state, worker.claims.IsExclusive());
+	if (std::shared_ptr<IReplicationView> view = worker.view.lock())
 	{
-		return;
+		const SConnectionId& connection = view->GetConnectionId();
+		cigTrace(static_cast<ESeverity>(6), { static_cast<ETraceTag>(220), static_cast<ETraceTag>(110) },
+			"DGS State Transition", "DGS changed state - name=$$ connection={$$, $$} node_id=$$ index=$$ oldState=$$ newState=$$",
+			STraceScope::GetTraceId(), view->GetProcessName(), connection.GetIndex(), connection.GetSalt(),
+			view->GetRemoteNetworkNodeId().m_guid, index, static_cast<unsigned int>(previous), static_cast<unsigned int>(state));
 	}
-
-	uint16_t index = INVALID_INDEX;
-	if (m_dgsData.m_idFreeList.empty())
-	{
-		CRY_ASSERT(m_dgsData.m_entries.size() < std::numeric_limits<TIndex>::max());
-		index = static_cast<uint16_t>(m_dgsData.m_entries.size());
-		m_dgsData.m_entries.emplace_back();
-		m_dgsData.Reset(index);
-	}
-	else
-	{
-		index = m_dgsData.m_idFreeList.back();
-		m_dgsData.m_idFreeList.pop_back();
-	}
-
-	CRY_ASSERT(index != INVALID_INDEX);
-	m_dgsData.m_entries[index].m_pServerView = pServerView;
-	m_dgsData.m_entries[index].m_startupTime = gEnv->pTimer->GetAsyncTime();
-	m_IdToIndex[connId.GetIndex()] = index;
-	TransitionDGSToState(index, eDS_NotReady);
 }
 
-void CDGSManager::Remove(std::shared_ptr<IReplicationView> pServerView)
+void CDGSManager::RegisterClaim(CDGSClaim& claim)
 {
 	AssertPhase(EDGSPhase::Maintenance);
-	if (pServerView == nullptr)
-	{
-		return;
-	}
-
-	const SConnectionId connId = pServerView->GetConnectionId();
-	const std::unordered_map<unsigned int, uint16_t>::iterator it = m_IdToIndex.find(connId.GetIndex());
-	if (it != m_IdToIndex.end())
-	{
-		const uint16_t index = it->second;
-		TransitionDGSToState(index, eDS_Invalid);
-		m_IdToIndex.erase(it);
-
-		if (index < m_dgsData.m_entries.size())
-		{
-			if (index == m_dgsData.m_entries.size() - 1)
-			{
-				m_dgsData.m_entries.pop_back();
-			}
-			else
-			{
-				m_dgsData.Reset(index);
-				m_dgsData.m_idFreeList.push_back(index);
-			}
-		}
-		else
-		{
-			CRY_ASSERT_MESSAGE(false, "Attempting to remove an out-of-bounds index");
-		}
-	}
+	const size_t previousCount = m_fleet.labels.size();
+	m_fleet.RegisterClaim(claim);
+	if (previousCount != m_fleet.labels.size())
+		RegisterLabelMetrics(m_fleet.labels.back());
 }
 
-void CDGSManager::Disconnect(std::shared_ptr<IReplicationView> pServerView, SDisconnectionInfo&& info)
+void CDGSManager::RequestClaim(CDGSClaim& claim)
 {
-	AssertPhase(EDGSPhase::Maintenance);
-	if (pServerView != nullptr)
-	{
-		pServerView->Disconnect(info);
-		Remove(pServerView);
-	}
+	m_fleet.RequestClaim(claim, m_phase == EDGSPhase::Assignment);
 }
 
-uint16_t CDGSManager::GetIndexForConnection(unsigned int connectionIndex) const
-{
-	const std::unordered_map<unsigned int, uint16_t>::const_iterator it = m_IdToIndex.find(connectionIndex);
-	return (it != m_IdToIndex.end()) ? it->second : INVALID_INDEX;
-}
-
-void CDGSManager::TransitionDGSToState(uint16_t index, EDGSState newState)
-{
-	AssertPhase(EDGSPhase::Maintenance);
-	const EDGSState currentState = GetDGSState(index);
-	if (currentState == newState)
-	{
-		if (currentState != eDS_Invalid)
-		{
-			CRY_ASSERT((currentState == eDS_Invalid) || (std::find(m_sortedLists[currentState].begin(), m_sortedLists[currentState].end(), index) != m_sortedLists[currentState].end()));
-		}
-		return;
-	}
-
-	m_dgsData.m_entries[index].m_currentState = newState;
-
-	if (std::shared_ptr<IReplicationView> pView = GetDGSView(index).lock())
-	{
-		const SConnectionId& connId = pView->GetConnectionId();
-		cigTrace(
-			static_cast<ESeverity>(6),
-			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110) },
-			"DGS State Transition",
-			"DGS changed state - name=$$ connection={$$, $$} node_id=$$ index=$$ oldState=$$ newState=$$",
-			STraceScope::GetTraceId(),
-			pView->GetProcessName(),
-			connId.GetIndex(),
-			connId.GetSalt(),
-			pView->GetRemoteNetworkNodeId().m_guid,
-			index,
-			static_cast<unsigned int>(newState),
-			static_cast<unsigned int>(currentState));
-	}
-	else
-	{
-		CRY_ASSERT_MESSAGE(false, "Invalid DGS View during state transition");
-	}
-
-	std::vector<uint16_t>& oldList = m_sortedLists[currentState];
-	const std::vector<uint16_t>::iterator foundIt = std::find(oldList.begin(), oldList.end(), index);
-	const bool found = (foundIt != oldList.end());
-	if (found)
-	{
-		oldList.erase(foundIt);
-	}
-	CRY_ASSERT_MESSAGE((currentState == eDS_Invalid) || found, "DGS is not in the correct sorted list");
-
-	if (newState != eDS_Invalid)
-	{
-		m_sortedLists[newState].push_back(index);
-		m_sortedListsDirtyFlags[newState] = true;
-	}
-}
-
-std::weak_ptr<IReplicationView> CDGSManager::GetBestDGSInternal(float balanceBias)
+void CDGSManager::RecordReplicas(CDGSClaim& claim, const CCigBitSet<1024>& replicas)
 {
 	AssertPhase(EDGSPhase::Assignment);
-	CIG_PROFILE_FUNCTION(ePS_Network);
-
-	if (!HasMinimumDGSCountForAssignment())
+	if (!claim.TracksReplicas() || claim.GetDGSIndex() != UINT16_MAX)
+		return;
+	unsigned int connection = replicas.FindFirstSet(0);
+	while (connection < replicas.Size())
 	{
-		return std::weak_ptr<IReplicationView>();
-	}
-
-	const EDGSState searchOrder[5] =
-	{
-		(m_config->prioritize_unused.m_value != 0) ? eDS_Unused : eDS_Working,
-		eDS_Underloaded,
-		(m_config->prioritize_unused.m_value != 0) ? eDS_Working : eDS_Unused,
-		eDS_Full,
-		eDS_Overloaded,
-	};
-
-	EDGSState selectedState = eDS_Invalid;
-	for (const EDGSState candidateState : searchOrder)
-	{
-		if (!m_sortedLists[candidateState].empty())
+		const unsigned int word = connection / 64;
+		uint64_t mask = 0;
+		do
 		{
-			selectedState = candidateState;
-			break;
+			mask |= uint64_t{1} << (connection % 64);
+			connection = replicas.FindFirstSet(connection + 1);
 		}
+		while (connection < replicas.Size() && connection / 64 == word);
+		std::atomic<uint64_t>& holders = claim.m_replicaHolders[word];
+		if ((holders.load() & mask) != mask)
+			holders.fetch_or(mask);
 	}
+}
 
-	if (selectedState == eDS_Invalid)
+void CDGSManager::FulfillClaims()
+{
+	for (bool labelled : {true, false})
 	{
-		return std::weak_ptr<IReplicationView>();
-	}
-
-	std::vector<uint16_t>& list = m_sortedLists[selectedState];
-	ESortDirection sortDirection = ESortDirection::LowestFirst;
-	if (selectedState == eDS_Underloaded)
-	{
-		sortDirection = ESortDirection::HighestFirst;
-	}
-	else if (selectedState == eDS_Unused)
-	{
-		sortDirection = ESortDirection::AgeOrder;
-	}
-
-	if (list.size() == 1 || sortDirection == ESortDirection::HighestFirst || sortDirection == ESortDirection::AgeOrder)
-	{
-		const uint16_t chosenIndex = list.front();
-		SDGSEntry& entry = m_dgsData.m_entries[chosenIndex];
-		float currentBias = entry.m_bias.load();
-		while (!entry.m_bias.compare_exchange_weak(currentBias, currentBias + balanceBias))
+		std::deque<CDGSClaim*>::iterator out = m_fleet.pending.begin();
+		for (CDGSClaim* claim : m_fleet.pending)
 		{
-		}
-		m_sortedListsDirtyFlags[selectedState] = true;
-		return entry.m_pServerView;
-	}
-
-	const uint64_t maxRetries = static_cast<uint64_t>(m_config->dgs_retrieval_retries.m_value);
-	for (uint64_t retry = 0; retry < maxRetries; ++retry)
-	{
-		for (size_t i = 0; i < list.size(); ++i)
-		{
-			const uint16_t dgsIndex = list[i];
-			const float currentScore = GetDGSEstimatedScore(dgsIndex);
-			if (i + 1 < list.size())
+			if ((claim->m_label != 0) == labelled)
 			{
-				const uint16_t nextIndex = list[i + 1];
-				const float nextScore = GetDGSEstimatedScore(nextIndex);
-				if (currentScore + balanceBias <= nextScore)
+				const uint16_t index = m_fleet.FindEntryForClaim(*claim);
+				if (index != UINT16_MAX)
 				{
-					SDGSEntry& entry = m_dgsData.m_entries[dgsIndex];
-					float expectedBias = entry.m_bias.load();
-					if (entry.m_bias.compare_exchange_strong(expectedBias, expectedBias + balanceBias))
-					{
-						m_sortedListsDirtyFlags[selectedState] = true;
-						return entry.m_pServerView;
-					}
+					BindClaim(*claim, index);
+					continue;
+				}
+				if (claim->TracksReplicas() && claim->m_replicaEpoch < m_fleet.assignmentEpoch)
+				{
+					claim->ClearReplicas();
+					claim->m_replicaEpoch = m_fleet.assignmentEpoch;
 				}
 			}
-			else if (i > 0)
-			{
-				const uint16_t prevIndex = list[i - 1];
-				const float prevScore = GetDGSEstimatedScore(prevIndex);
-				if (currentScore < prevScore + balanceBias)
-				{
-					SDGSEntry& entry = m_dgsData.m_entries[dgsIndex];
-					float expectedBias = entry.m_bias.load();
-					if (entry.m_bias.compare_exchange_strong(expectedBias, expectedBias + balanceBias))
-					{
-						m_sortedListsDirtyFlags[selectedState] = true;
-						return entry.m_pServerView;
-					}
-				}
-			}
+			*out++ = claim;
 		}
+		m_fleet.pending.erase(out, m_fleet.pending.end());
 	}
-
-	const uint16_t fallbackIndex = list.back();
-	SDGSEntry& fallbackEntry = m_dgsData.m_entries[fallbackIndex];
-	float currentBias = fallbackEntry.m_bias.load();
-	while (!fallbackEntry.m_bias.compare_exchange_weak(currentBias, currentBias + balanceBias))
-	{
-	}
-	m_sortedListsDirtyFlags[selectedState] = true;
-	return fallbackEntry.m_pServerView;
 }
 
-CDGSManager::EDGSState CDGSManager::GetDGSState(uint16_t index) const
+void CDGSManager::BindClaim(CDGSClaim& claim, uint16_t index)
 {
-	CRY_ASSERT(index != INVALID_INDEX);
-	CRY_ASSERT(index < m_dgsData.m_entries.size());
-	return m_dgsData.m_entries[index].m_currentState;
+	SDGSEntry& worker = m_fleet.workers[index];
+	const EDGSClaimOverloadProtection protection = m_fleet.Protection(claim);
+	const float reserved = protection == EDGSClaimOverloadProtection::Exclusive ? m_fleet.settings.overloaded_enter : claim.m_params.reservedBias;
+	SLoadCostBias::ApplyDelta(worker.bias, reserved, 0.0f);
+	worker.lastBind = ++m_fleet.event;
+	claim.m_lastBoundOrReleased = worker.lastBind;
+	if (protection == EDGSClaimOverloadProtection::Exclusive)
+		m_fleet.labels[worker.label].ChangeExclusivity(worker.state.load(), true);
+	worker.claims.Bind(claim, index, protection, reserved);
+	if (worker.state == EDGSState::Unused)
+		TransitionDGSToState(index, EDGSState::Working);
+	TransitionDGSToState(index, m_fleet.settings.Raise(worker.state, worker.Score()));
 }
 
-std::weak_ptr<IReplicationView> CDGSManager::GetDGSView(uint16_t index) const
-{
-	CRY_ASSERT(index != INVALID_INDEX);
-	CRY_ASSERT(index < m_dgsData.m_entries.size());
-	return m_dgsData.m_entries[index].m_pServerView;
-}
-
-float CDGSManager::GetDGSEstimatedScore(uint16_t index) const
-{
-	CRY_ASSERT(index != INVALID_INDEX);
-	CRY_ASSERT(index < m_dgsData.m_entries.size());
-	const SDGSEntry& entry = m_dgsData.m_entries[index];
-	return entry.m_confirmedScore + entry.m_bias.load();
-}
-
-CDGSManager::EBehavior CDGSManager::GetDGSBehavior(uint16_t index) const
-{
-	CRY_ASSERT(index != INVALID_INDEX);
-	CRY_ASSERT(index < m_dgsData.m_entries.size());
-	return s_behaviors[m_dgsData.m_entries[index].m_currentState];
-}
-
-void CDGSManager::UpdateConfirmedScore(uint16_t index, float score)
+void CDGSManager::ReleaseClaim(CDGSClaim& claim)
 {
 	AssertPhase(EDGSPhase::Maintenance);
-	const float oldScore = GetDGSEstimatedScore(index);
-	m_dgsData.m_entries[index].m_confirmedScore = score;
-
-	if (GetDGSState(index) > eDS_Unused)
-	{
-		const float newScore = GetDGSEstimatedScore(index);
-		if (std::shared_ptr<IReplicationView> pView = GetDGSView(index).lock())
-		{
-			const SConnectionId& connId = pView->GetConnectionId();
-			const float delta = newScore - oldScore;
-			cigTrace(
-				static_cast<ESeverity>(7),
-				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110) },
-				"DGS Load Score Updated",
-				"name=$$ connection={$$, $$} node_id=$$ index=$$ state=$$ oldScore=$$ newScore=$$ delta=$$",
-				STraceScope::GetTraceId(),
-				pView->GetProcessName(),
-				connId.GetIndex(),
-				connId.GetSalt(),
-				pView->GetRemoteNetworkNodeId().m_guid,
-				index,
-				static_cast<unsigned int>(GetDGSState(index)),
-				oldScore,
-				newScore,
-				delta);
-		}
-		else
-		{
-			CRY_ASSERT_MESSAGE(false, "Updating score for an invalid DGS View");
-			return;
-		}
-
-		AssertPhase(EDGSPhase::Maintenance);
-		const EDGSState currentState = GetDGSState(index);
-		CRY_ASSERT(currentState > eDS_Unused);
-		EDGSState targetState = currentState;
-
-		if (oldScore > newScore)
-		{
-			if (m_sortedLists[eDS_Working].size() <= 1 && m_sortedLists[eDS_Unused].empty())
-			{
-				targetState = eDS_Working;
-			}
-			else
-			{
-				const float estimatedScore = GetDGSEstimatedScore(index);
-				while (targetState != eDS_Underloaded)
-				{
-					float threshold = 0.0f;
-					switch (targetState)
-					{
-					case eDS_Working:
-						threshold = m_config->underloaded_enter.m_value;
-						break;
-					case eDS_Full:
-						threshold = m_config->full_leave.m_value;
-						break;
-					case eDS_Overloaded:
-						threshold = m_config->overloaded_leave.m_value;
-						break;
-					default:
-						break;
-					}
-					if (estimatedScore >= threshold)
-					{
-						break;
-					}
-					const EDGSState next = s_transistionTable[targetState][eS_LoadTooLow];
-					if (next == eDS_Invalid)
-					{
-						CRY_ASSERT_MESSAGE(false, "Undefined transition between two DGS states");
-						break;
-					}
-					targetState = next;
-				}
-			}
-		}
-		else if (newScore > oldScore)
-		{
-			const float estimatedScore = GetDGSEstimatedScore(index);
-			while (targetState != eDS_Overloaded)
-			{
-				float threshold = 0.0f;
-				switch (targetState)
-				{
-				case eDS_Underloaded:
-					threshold = m_config->underloaded_leave.m_value;
-					break;
-				case eDS_Working:
-					threshold = m_config->full_enter.m_value;
-					break;
-				case eDS_Full:
-					threshold = m_config->overloaded_enter.m_value;
-					break;
-				default:
-					break;
-				}
-				if (estimatedScore < threshold)
-				{
-					break;
-				}
-				const EDGSState next = s_transistionTable[targetState][eS_LoadTooHigh];
-				if (next == eDS_Invalid)
-				{
-					CRY_ASSERT_MESSAGE(false, "Undefined transition between two DGS states");
-					break;
-				}
-				targetState = next;
-			}
-		}
-
-		if (currentState == targetState)
-		{
-			m_sortedListsDirtyFlags[currentState] = true;
-		}
-		else
-		{
-			TransitionDGSToState(index, targetState);
-		}
-	}
+	const uint16_t index = m_fleet.ReleaseClaim(claim);
+	if (index == UINT16_MAX)
+		return;
+	const SDGSEntry& worker = m_fleet.workers[index];
+	TransitionDGSToState(index, m_fleet.settings.Lower(worker.state, worker.Score()));
+	if (worker.empty && worker.bias.load().reserved <= 0.0f)
+		TransitionToUnused(index);
 }
 
-void CDGSManager::UpdateEstimatedBias(uint16_t index, float bias, bool isDelta)
+std::weak_ptr<IReplicationView> CDGSManager::GetClaimView(const CDGSClaim& claim) const
 {
-	const float oldScore = GetDGSEstimatedScore(index);
-	SDGSEntry& entry = m_dgsData.m_entries[index];
-	if (isDelta)
-	{
-		float current = entry.m_bias.load();
-		while (!entry.m_bias.compare_exchange_weak(current, current + bias))
-		{
-		}
-	}
-	else
-	{
-		entry.m_bias.store(bias);
-	}
-
-	const float newScore = GetDGSEstimatedScore(index);
-	if (std::shared_ptr<IReplicationView> pView = GetDGSView(index).lock())
-	{
-		const SConnectionId& connId = pView->GetConnectionId();
-		const float delta = newScore - oldScore;
-		cigTrace(
-			static_cast<ESeverity>(7),
-			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110) },
-			"DGS Bias Updated",
-			"name=$$ connection={$$, $$} node_id=$$ index=$$ state=$$ oldBias=$$ newBias=$$ delta=$$ override=$$",
-			STraceScope::GetTraceId(),
-			pView->GetProcessName(),
-			connId.GetIndex(),
-			connId.GetSalt(),
-			pView->GetRemoteNetworkNodeId().m_guid,
-			index,
-			static_cast<unsigned int>(GetDGSState(index)),
-			oldScore,
-			newScore,
-			delta,
-			isDelta);
-		m_sortedListsDirtyFlags[GetDGSState(index)] = true;
-	}
-	else
-	{
-		CRY_ASSERT_MESSAGE(false, "Updating bias for an invalid DGS View");
-	}
+	const uint16_t index = claim.GetDGSIndex();
+	if (index == UINT16_MAX)
+		return {};
+	return m_fleet.workers[index].view;
 }
 
-size_t CDGSManager::ComputeNeededDGSCount() const
+void CDGSManager::BeginAssignment()
 {
-	const size_t withCapacity = m_sortedLists[eDS_Underloaded].size() + m_sortedLists[eDS_Working].size();
-	const size_t minUnused = static_cast<size_t>(std::max(m_config->unused_min.m_value, (withCapacity == 0) ? 1 : 0));
-	const size_t noCapacity = m_sortedLists[eDS_Full].size() + m_sortedLists[eDS_Overloaded].size() + m_sortedLists[eDS_Retiring].size();
-	size_t needed = withCapacity + noCapacity + minUnused;
-
-	const size_t fleetMin = static_cast<size_t>(m_config->fleet_min.m_value);
-	const size_t fleetMax = static_cast<size_t>(m_config->fleet_max.m_value);
-	size_t upperLimit = (m_maxDGSCount != 0) ? std::min<size_t>(m_maxDGSCount, fleetMax) : fleetMax;
-
-	if (needed > upperLimit)
+	AssertPhase(EDGSPhase::Maintenance);
+	m_phase = EDGSPhase::Assignment;
+	for (const std::pair<const unsigned int, uint16_t>& connection : m_connections)
 	{
-		needed = upperLimit;
+		const SDGSEntry& worker = m_fleet.workers[connection.second];
+		if (std::shared_ptr<IReplicationView> view = worker.view.lock())
+		{
+			const float bias = view->GetStreamingBias(worker.confirmed);
+			if (std::abs(worker.bias.load().streaming - bias) > std::numeric_limits<float>::epsilon())
+				SetStreamingBias(connection.second, bias);
+		}
 	}
-	if (needed < fleetMin)
+	m_fleet.SortForAssignment();
+}
+
+void CDGSManager::EndAssignment()
+{
+	AssertPhase(EDGSPhase::Assignment);
+	++m_fleet.assignmentEpoch;
+	m_phase = EDGSPhase::Maintenance;
+}
+
+std::weak_ptr<IReplicationView> CDGSManager::GetBestDGSInternal(float reserved, float streaming)
+{
+	AssertPhase(EDGSPhase::Assignment);
+	const uint16_t index = m_fleet.Assign({reserved, streaming}, true);
+	if (index == UINT16_MAX)
+		return {};
+	return m_fleet.workers[index].view;
+}
+
+std::weak_ptr<IReplicationView> CDGSManager::GetBestDGS(const CCigBitSet<1024>& connections, EDGSFilter filter) const
+{
+	AssertPhase(EDGSPhase::Assignment);
+	const SDGSEntry* best = nullptr;
+	EDGSBehavior bestBehavior = EDGSBehavior::Drain;
+	float bestScore = 0.0f;
+	for (unsigned int connection = connections.FindFirstSet(0); connection < connections.Size(); connection = connections.FindFirstSet(connection + 1))
 	{
-		needed = fleetMin;
+		const uint16_t index = GetIndexForConnection(connection);
+		if (index == UINT16_MAX)
+			continue;
+		const SDGSEntry& worker = m_fleet.workers[index];
+		const EDGSBehavior behavior = worker.Behavior();
+		if (worker.claims.IsExclusive() || (filter == EDGSFilter::ExcludeDrain && behavior == EDGSBehavior::Drain))
+			continue;
+		const float score = worker.Score();
+		if (!best || behavior < bestBehavior || (behavior == bestBehavior && score < bestScore))
+		{
+			best = &worker;
+			bestBehavior = behavior;
+			bestScore = score;
+		}
 	}
-	return needed;
+	return best ? best->view : std::weak_ptr<IReplicationView>();
+}
+
+void CDGSManager::RecvLoadBalancingScore(const SConnectionId& connectionId, float streamingBias, const SLoadCostReport& report)
+{
+	AssertPhase(EDGSPhase::Maintenance);
+	const uint16_t index = GetIndexForConnection(connectionId.GetIndex());
+	if (index == UINT16_MAX)
+		return;
+	SetStreamingBias(index, streamingBias);
+	SDGSEntry& worker = m_fleet.workers[index];
+	const float oldScore = worker.Score();
+	worker.confirmed = report;
+	if (worker.state <= EDGSState::Unused)
+		return;
+	const float score = worker.Score();
+	if (std::shared_ptr<IReplicationView> view = worker.view.lock())
+	{
+		cigTrace(static_cast<ESeverity>(7), { static_cast<ETraceTag>(226), static_cast<ETraceTag>(111) },
+			"DGS Load Score Updated", "name=$$ connection={$$, $$} node_id=$$ index=$$ state=$$ oldScore=$$ newScore=$$ delta=$$",
+			STraceScope::GetTraceId(), view->GetProcessName(), connectionId.GetIndex(), connectionId.GetSalt(),
+			view->GetRemoteNetworkNodeId().m_guid, index, static_cast<unsigned int>(worker.state.load()), oldScore, score, score - oldScore);
+	}
+	if (score < oldScore)
+		TransitionDGSToState(index, m_fleet.settings.Lower(worker.state, score));
+	else if (score > oldScore)
+		TransitionDGSToState(index, m_fleet.settings.Raise(worker.state, score));
+}
+
+void CDGSManager::SetStreamingBias(uint16_t index, float streamingBias)
+{
+	SDGSEntry& worker = m_fleet.workers[index];
+	const float oldScore = worker.Score();
+	SLoadCostBias::SetStreaming(worker.bias, streamingBias);
+	if (std::shared_ptr<IReplicationView> view = worker.view.lock())
+	{
+		const SConnectionId& connection = view->GetConnectionId();
+		cigTrace(static_cast<ESeverity>(7), { static_cast<ETraceTag>(226), static_cast<ETraceTag>(111) },
+			"DGS Streaming Bias Set", "name=$$ connection={$$, $$} node_id=$$ index=$$ state=$$ oldScore=$$ newScore=$$ streamingBias=$$",
+			STraceScope::GetTraceId(), view->GetProcessName(), connection.GetIndex(), connection.GetSalt(),
+			view->GetRemoteNetworkNodeId().m_guid, index, static_cast<unsigned int>(worker.state.load()), oldScore, worker.Score(), streamingBias);
+	}
 }
 
 void CDGSManager::UpdateScalingProposal()
 {
-	AssertPhase(EDGSPhase::Maintenance);
+	ICIGServicesInternal* internal = gEnv->pCIGServices->GetInternal();
+	IShardSupervisorService* supervisor = internal ? internal->GetShardSupervisorService() : nullptr;
+	if (!supervisor)
+		return;
+	m_fleet.shardCapacityLimited = supervisor->IsShardCapacityLimited();
+	if (!m_fleet.ProposalChanged())
+		return;
 
-	ICIGServicesInternal* pServicesInternal = gEnv->pCIGServices->GetInternal();
-	if (IShardSupervisorService* pSupervisorService = pServicesInternal->GetShardSupervisorService())
+	eastl::vector<SUnitRequest, eastl::allocator> proposal;
+	size_t total = 0;
+	std::array<size_t, 8> counts{};
+	for (SDGSLabel& label : m_fleet.labels)
 	{
-		const size_t numInUseNoCapacity =
-			m_sortedLists[eDS_Full].size() + m_sortedLists[eDS_Overloaded].size() + m_sortedLists[eDS_Retiring].size();
-		const size_t numInUseWithCapacity =
-			m_sortedLists[eDS_Underloaded].size() + m_sortedLists[eDS_Working].size();
-		const size_t numReserveNeeded = static_cast<size_t>(std::max(m_config->unused_min.m_value, (numInUseWithCapacity == 0) ? 1 : 0));
+		label.published = label.required;
+		for (size_t state = 0; state < counts.size(); ++state)
+			counts[state] += label.Count(static_cast<EDGSState>(state));
+		if (label.required == 0)
+			continue;
+		total += label.required;
+		SUnitRequest& request = proposal.emplace_back();
+		request.numUnits = static_cast<int>(label.required);
+		request.scalingLabel = label.name.c_str();
+	}
+	supervisor->SetScalingProposal(proposal);
+	cigTrace(static_cast<ESeverity>(5), { static_cast<ETraceTag>(226), static_cast<ETraceTag>(111) },
+		"Updated Scaling Proposal", "requested=$$ invalid=$$ notReady=$$ unused=$$ underloaded=$$ working=$$ full=$$ overloaded=$$ retiring=$$ fleet_min=$$ unused_min=$$ unused_max=$$",
+		STraceScope::GetTraceId(), total, counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7],
+		m_fleet.settings.fleet_min, m_fleet.settings.unused_min, m_fleet.settings.unused_max);
+}
 
-		const size_t lowerLimit = static_cast<size_t>(m_config->fleet_min.m_value);
-		const size_t fleetMax = static_cast<size_t>(m_config->fleet_max.m_value);
-		const size_t upperLimit = (m_maxDGSCount != 0) ? std::min<size_t>(m_maxDGSCount, fleetMax) : fleetMax;
+void CDGSManager::RegisterLabelMetrics(const SDGSLabel& label)
+{
+	if (!m_enableMetrics)
+		return;
+	LabelGauges& gauges = m_stateGauges.emplace_back();
+	IMetrics* metrics = gEnv->pCIGServices ? gEnv->pCIGServices->GetMetrics() : nullptr;
+	if (!metrics)
+		return;
 
-		size_t proposalNumber = numInUseNoCapacity + numInUseWithCapacity + numReserveNeeded;
-		if (proposalNumber > upperLimit)
+	static const std::array<const char*, 8> stateNames = {
+		"Invalid", "NotReady", "Unused", "Underloaded", "Working", "Full", "Overloaded", "Retiring"
+	};
+	for (size_t group = 0; group < label.counts.size(); ++group)
+	{
+		const char* exclusive = group == 0 ? "false" : "true";
+		for (size_t state = 0; state < stateNames.size(); ++state)
 		{
-			proposalNumber = upperLimit;
+			const char* name = stateNames[state];
+			std::map<std::string, std::string> tags{
+				{"component", "dgs_state_entries"}, {"state", name}, {"label", label.name}, {"exclusive", exclusive}
+			};
+			const std::string description = std::string("Current number of DGS entries in ") + name
+				+ " state for label \"" + label.name + "\" (exclusive=" + exclusive + ")";
+			gauges[group * stateNames.size() + state] = metrics->CreateGauge(Metrics::Domain::load_balancing,
+				Metrics::Metric::count, Metrics::Unit::none, Metrics::Suffix::current, std::move(tags), description.c_str());
 		}
-		if (proposalNumber < lowerLimit)
-		{
-			proposalNumber = lowerLimit;
-		}
-
-		CRY_ASSERT(proposalNumber <= static_cast<size_t>(std::numeric_limits<int>::max()));
-
-		eastl::vector<SUnitRequest, eastl::allocator> scalingProposal;
-		SUnitRequest unitRequest;
-		unitRequest.numUnits = static_cast<int>(proposalNumber);
-		unitRequest.scalingLabel = "";
-		scalingProposal.push_back(unitRequest);
-
-		pSupervisorService->UpdateScalingProposal(scalingProposal);
-
-		cigTrace(
-			static_cast<ESeverity>(5),
-			{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110) },
-			"Updated Scaling Proposal",
-			"requested=$$ withCapacity=$$ noCapacity=$$ reserve=$$ lowerLimit=$$ upperLimit=$$",
-			STraceScope::GetTraceId(),
-			proposalNumber,
-			numInUseWithCapacity,
-			numInUseNoCapacity,
-			numReserveNeeded,
-			lowerLimit,
-			upperLimit);
 	}
 }
 
-void CDGSManager::SortListByLowestLoad(std::vector<uint16_t>& list)
+void CDGSManager::UpdateMetrics() const
 {
-	std::stable_sort(list.begin(), list.end(), [this](uint16_t lhs, uint16_t rhs)
+	for (size_t label = 0; label < m_stateGauges.size(); ++label)
 	{
-		return GetDGSEstimatedScore(lhs) < GetDGSEstimatedScore(rhs);
-	});
-}
-
-void CDGSManager::SortListByHighestLoad(std::vector<uint16_t>& list)
-{
-	std::stable_sort(list.begin(), list.end(), [this](uint16_t lhs, uint16_t rhs)
-	{
-		return GetDGSEstimatedScore(lhs) > GetDGSEstimatedScore(rhs);
-	});
-}
-
-bool CDGSManager::HasMinimumDGSCountForAssignment() const
-{
-	if (m_config->assign_when_all_dgs_connected.m_value <= 0)
-	{
-		return true;
+		size_t index = 0;
+		for (const std::array<std::atomic<int32_t>, 8>& group : m_fleet.labels[label].counts)
+		{
+			for (const std::atomic<int32_t>& count : group)
+			{
+				const StateGauge& gauge = m_stateGauges[label][index++];
+				if (gauge)
+					gauge->Set(static_cast<double>(count.load()));
+			}
+		}
 	}
-
-	const size_t activeCount = m_IdToIndex.size() - m_sortedLists[eDS_Invalid].size() - m_sortedLists[eDS_NotReady].size();
-	return activeCount >= ComputeNeededDGSCount();
 }

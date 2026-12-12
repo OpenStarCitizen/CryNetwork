@@ -1,6 +1,6 @@
 #pragma once
 
-#include <CigServices/IShardSupervisorService.h>
+#include <CryNetwork/IShardSupervisorServiceListener.h>
 #include "CigFixedSizeFunction.h"
 #include "Gateway/NetNub.h"
 

@@ -17,7 +17,7 @@
 CDGSAssignmentManagerConfig::CDGSAssignmentManagerConfig(StartupConfig::IConfigManager* pManager)
 	: StartupConfig::IConfig(pManager, "net_rl", "dgs_assignment_manager", "DGS Assignment Manager settings")
 	, track_dgs_assignments(this, "track_dgs_assignments", 0)
-	, territory_load_cost_biasing(this, "territory_load_cost_biasing", 0.91f)
+	, streaming_group_load_cost_biasing(this, "streaming_group_load_cost_biasing", 0.001f)
 {
 }
 
@@ -35,8 +35,7 @@ std::weak_ptr<IReplicationView> CDGSAssignmentManager::GetBestAuthorityOnFullySt
 		return std::weak_ptr<IReplicationView>();
 	}
 
-	if ((pRepEnt->GetParentAttachId() != 1186995890u || (pRepEnt->GetFlags() & 0x1800) != 0x1000) &&
-		(pRepEnt->GetModifiers() & 0x800) == 0)
+	if (!pRepEnt->IsAuthorityRoot())
 	{
 		return pRepEnt->GetParent()->GetAuthoritativeHost();
 	}
@@ -46,49 +45,12 @@ std::weak_ptr<IReplicationView> CDGSAssignmentManager::GetBestAuthorityOnFullySt
 		return std::weak_ptr<IReplicationView>();
 	}
 
-	if (m_pTerritoryManager != nullptr && (pRepEnt->GetFlags() & 0x2000) == 0)
+	if (m_pTerritoryManager != nullptr && !pRepEnt->IsUnstreamable())
 	{
 		const uint16_t territoryIndex = m_pTerritoryManager->FindTerritoryOfEntity(pRepEnt);
-		if (territoryIndex != 0xFFFF)
+		if (territoryIndex < 0xFFFE)
 		{
-			std::weak_ptr<IReplicationView> pCurrentGoverningView = m_pTerritoryManager->GetGoverningViewOfTerritory(territoryIndex);
-			if (pCurrentGoverningView.expired())
-			{
-				const CTerritoryManager::SViewAssignmentResult assignmentResult =
-					m_pTerritoryManager->TrySetAndGetGoverningViewOfTerritory(territoryIndex, pRequestingView);
-				if (assignmentResult.m_success)
-				{
-					if (std::shared_ptr<IReplicationView> pGoverningView = assignmentResult.m_pGoverningView.lock())
-					{
-						const SConnectionId connId = pGoverningView->GetConnectionId();
-						m_dgsManager->AssertPhase(CDGSManager::EDGSPhase::Assignment);
-						const uint16_t dgsIndex = m_dgsManager->GetIndexForConnection(connId.GetIndex());
-						if (dgsIndex != CDGSManager::INVALID_INDEX)
-						{
-							m_dgsManager->UpdateEstimatedBias(dgsIndex, m_config->territory_load_cost_biasing.m_value, true);
-						}
-
-						if (m_config->track_dgs_assignments.m_value >= 1)
-						{
-							cigTrace(
-								static_cast<ESeverity>(5),
-								{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(49) },
-								"Territory Server Assignment (GetBestAuthorityOnFullyStreamedIn)",
-								"Server connection name: $$ index: $$ entity that assigned the governing server view:entityId=$$, lookupId={$$, $$}, className=\"$$\", classCrc=$$",
-								STraceScope::GetTraceId(),
-								pGoverningView->GetProcessName(),
-								connId.GetIndex(),
-								pRepEnt->GetEntityId(),
-								pRepEnt->GetLookupId().m_index,
-								pRepEnt->GetLookupId().m_salt,
-								pRepEnt->GetEntityClassName(),
-								pRepEnt->GetEntityClassCRC());
-						}
-					}
-				}
-				return assignmentResult.m_pGoverningView;
-			}
-			return pCurrentGoverningView;
+			return m_pTerritoryManager->GetGoverningViewOfTerritory(territoryIndex);
 		}
 	}
 
@@ -107,8 +69,7 @@ std::weak_ptr<IReplicationView> CDGSAssignmentManager::GetBestAuthorityOnParentC
 {
 	CRY_ASSERT(CryGetCurrentThreadId() == CNetwork::Get()->GetThreadId());
 
-	if ((pRepEnt->GetParentAttachId() != 1186995890u || (pRepEnt->GetFlags() & 0x1800) != 0x1000) &&
-		(pRepEnt->GetModifiers() & 0x800) == 0)
+	if (!pRepEnt->IsAuthorityRoot())
 	{
 		return pRepEnt->GetParent()->GetAuthoritativeHost();
 	}
@@ -151,58 +112,13 @@ void CDGSAssignmentManager::ProcessStarHashResult(
 	if (m_pTerritoryManager != nullptr)
 	{
 		const uint16_t territoryIndex = m_pTerritoryManager->FindTerritoryOfEntity(pRepEnt);
-		if (territoryIndex != 0xFFFF)
+		if (territoryIndex < 0xFFFE)
 		{
-			if (std::shared_ptr<IReplicationView> pGoverningView = m_pTerritoryManager->GetGoverningViewOfTerritory(territoryIndex).lock())
+			const CCigBitSet<1024>* replicas = pRepEnt->GetFullyBoundServerViews();
+			if (std::shared_ptr<IReplicationView> view = m_pTerritoryManager->RequestGoverningView(territoryIndex, replicas).lock())
 			{
-				m_pTerritoryManager->SetTerritoryInUse(territoryIndex);
-				desiredViewsBitSet.Set(pGoverningView->GetConnectionId().GetIndex());
-				return;
+				desiredViewsBitSet.Set(view->GetConnectionId().GetIndex());
 			}
-
-			CigFixedSizeFunction<8, 0, std::weak_ptr<IReplicationView>()> governingViewFunctor = [this]() -> std::weak_ptr<IReplicationView>
-			{
-				m_dgsManager->AssertPhase(CDGSManager::EDGSPhase::Assignment);
-				return m_dgsManager->GetBestDGSInternal(m_config->territory_load_cost_biasing.m_value);
-			};
-
-			const CTerritoryManager::SViewAssignmentResult assignmentResult =
-				m_pTerritoryManager->TrySetAndGetGoverningViewOfTerritory(territoryIndex, governingViewFunctor);
-			if (std::shared_ptr<IReplicationView> pNewGoverningView = assignmentResult.m_pGoverningView.lock())
-			{
-				const unsigned int connIndex = pNewGoverningView->GetConnectionId().GetIndex();
-				if (assignmentResult.m_success && m_config->track_dgs_assignments.m_value >= 1)
-				{
-					cigTrace(
-						static_cast<ESeverity>(5),
-						{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(49) },
-						"Territory Server Assignment",
-						"Server connection name: $$ index: $$ entity that assigned the governing server view:entityId=$$, lookupId={$$, $$}, className=\"$$\", classCrc=$$",
-						STraceScope::GetTraceId(),
-						pNewGoverningView->GetProcessName(),
-						connIndex,
-						pRepEnt->GetEntityId(),
-						pRepEnt->GetLookupId().m_index,
-						pRepEnt->GetLookupId().m_salt,
-						pRepEnt->GetEntityClassName(),
-						pRepEnt->GetEntityClassCRC());
-				}
-				m_pTerritoryManager->SetTerritoryInUse(territoryIndex);
-				desiredViewsBitSet.Set(connIndex);
-				return;
-			}
-
-			cigTrace(
-				static_cast<ESeverity>(4),
-				{ static_cast<ETraceTag>(220), static_cast<ETraceTag>(110), static_cast<ETraceTag>(144), static_cast<ETraceTag>(49) },
-				"Server Assignment Failed (Static Meshing)",
-				"The DGS manager was unable to find a new governing view for the territory:entityId=$$, lookupId={$$, $$}, className=\"$$\", classCrc=$$",
-				STraceScope::GetTraceId(),
-				pRepEnt->GetEntityId(),
-				pRepEnt->GetLookupId().m_index,
-				pRepEnt->GetLookupId().m_salt,
-				pRepEnt->GetEntityClassName(),
-				pRepEnt->GetEntityClassCRC());
 			return;
 		}
 	}
@@ -218,7 +134,8 @@ void CDGSAssignmentManager::ProcessStarHashResult(
 		}
 
 		m_dgsManager->AssertPhase(CDGSManager::EDGSPhase::Assignment);
-		if (std::shared_ptr<IReplicationView> pBestServer = m_dgsManager->GetBestDGSInternal(0.0f).lock())
+		const float streamingBias = m_config->streaming_group_load_cost_biasing.m_value;
+		if (std::shared_ptr<IReplicationView> pBestServer = m_dgsManager->GetBestDGSInternal(0.0f, streamingBias).lock())
 		{
 			const unsigned int connIndex = pBestServer->GetConnectionId().GetIndex();
 			if (m_config->track_dgs_assignments.m_value >= 1)
@@ -258,8 +175,7 @@ void CDGSAssignmentManager::ProcessStarHashResult(
 
 std::weak_ptr<IReplicationView> CDGSAssignmentManager::GetBestAuthorityOnQueuedAuthorityChange(CigPODWeakPtr<const CReplicatedEntity> pRepEnt)
 {
-	if ((pRepEnt->GetParentAttachId() != 1186995890u || (pRepEnt->GetFlags() & 0x1800) != 0x1000) &&
-		(pRepEnt->GetModifiers() & 0x800) == 0)
+	if (!pRepEnt->IsAuthorityRoot())
 	{
 		return pRepEnt->GetParent()->GetAuthoritativeHost();
 	}

@@ -15,10 +15,12 @@
 #include "Replication/CET_ReplicationView.h"
 #include "Replication/CET_ReplicationViewNetworked.h"
 #include "Replication/ContextEstablisher.h"
+#include "Replication/DGSManager.h"
 #include "Replication/GameContextProxy.h"
 #include "Replication/HostType.h"
 #include "Replication/IReplicationModel.h"
 #include "Replication/LayoutCompare.h"
+#include "Replication/LoadCostCalculator.h"
 #include "Replication/ReplicatedEntity.h"
 #include "Replication/ReplicatedEntityClassRegistry.h"
 #include "Replication/ReplicatedEntityView.h"
@@ -30,6 +32,7 @@
 #include "Replication/Services/SpawnResolutionClient.h"
 #include "Replication/Services/SpawnResolutionNetworkBridge.h"
 #include "Replication/StreamingBubbleManager.h"
+#include "Replication/Structs/SReplicationViewNetworkedConfig.h"
 
 namespace
 {
@@ -48,36 +51,6 @@ namespace
 		}
 	}
 }
-
-struct SReplicationViewNetworkedConfig : public StartupConfig::IConfig
-{
-private:
-	friend struct StartupConfig::SAutoRegisterConfig<SReplicationViewNetworkedConfig>;
-	friend class ICigStartupConfig;
-
-	explicit SReplicationViewNetworkedConfig(StartupConfig::IConfigManager* pManager)
-		: StartupConfig::IConfig(pManager, "net_rl", "netview", "ReplicationViewNetworked settings")
-		, dirty_list_max_server(this, "dirty_list_max_server", 3200000)
-		, dirty_list_keep_server(this, "dirty_list_keep_server", 320000)
-		, dirty_list_max_client(this, "dirty_list_max_client", 1600000)
-		, dirty_list_keep_client(this, "dirty_list_keep_client", 160000)
-		, snaphot_writes_max_to_server(this, "snaphot_writes_max_to_server", std::numeric_limits<int>::max())
-		, snaphot_writes_max_to_client(this, "snaphot_writes_max_to_client", std::numeric_limits<int>::max())
-		, snaphot_writes_max_server_to_replicant(this, "snaphot_writes_max_server_to_replicant", std::numeric_limits<int>::max())
-		, snaphot_writes_max_client_to_replicant(this, "snaphot_writes_max_client_to_replicant", std::numeric_limits<int>::max())
-	{
-	}
-
-public:
-	StartupConfig::SValue<int> dirty_list_max_server;
-	StartupConfig::SValue<int> dirty_list_keep_server;
-	StartupConfig::SValue<int> dirty_list_max_client;
-	StartupConfig::SValue<int> dirty_list_keep_client;
-	StartupConfig::SValue<int> snaphot_writes_max_to_server;
-	StartupConfig::SValue<int> snaphot_writes_max_to_client;
-	StartupConfig::SValue<int> snaphot_writes_max_server_to_replicant;
-	StartupConfig::SValue<int> snaphot_writes_max_client_to_replicant;
-};
 
 StartupConfig::SAutoRegisterConfig<SReplicationViewNetworkedConfig> g_AutoRegConfigSReplicationViewNetworkedConfig;
 
@@ -192,19 +165,22 @@ std::shared_ptr<CReplicationViewNetworked> CReplicationViewNetworked::CreateRepl
 		return nullptr;
 	}
 
-	IReplicationModel* pReplicationModel = pReplicationLayer->m_pReplicationModel.get();
+	CReplicationModel* pReplicationModel = pReplicationLayer->GetReplicationModel();
 	const bool bindAllEntities = !pReplicationModel->IsBindCullingEnabled();
 	CReplicationViewNetworked* pRawView = new CReplicationViewNetworked(pChannel, pReplicationModel, remoteHostType, bindAllEntities);
 	std::shared_ptr<CReplicationViewNetworked> pView(pRawView, &CReplicationView::ReplicationViewDeleter);
+	pView->TickLoadCost();
 
 	pReplicationModel->ChangeSubscription(pView, pView->GetReplicationViewEvents());
 	CRY_ASSERT(pView->GetLocalState() == eCVS_Initial);
 	return pView;
 }
 
+CReplicationViewNetworked::~CReplicationViewNetworked() = default;
+
 CReplicationViewNetworked::CReplicationViewNetworked(
 	CNetChannel* pChannel,
-	IReplicationModel* pReplicationModel,
+	CReplicationModel* pReplicationModel,
 	EHostType remoteHostType,
 	bool bindAllEntities)
 	: CReplicationViewAsyncSpawns(
@@ -217,7 +193,8 @@ CReplicationViewNetworked::CReplicationViewNetworked(
 		pChannel->m_params.m_info.m_serviceId,
 		pChannel->GetPlayerGEID(),
 		pChannel->m_connectionId,
-		GetLocalHostType(),
+		gEnv->bDedicated ? pReplicationModel->GetLocalHostType() :
+			(remoteHostType == EHostType::GameClient ? EHostType::Replicant : EHostType::GameClient),
 		remoteHostType,
 		pChannel->GetRemoteNetworkNodeId(),
 		pChannel->m_params.m_info.m_unitClaimLabel)
@@ -232,28 +209,18 @@ CReplicationViewNetworked::CReplicationViewNetworked(
 			: static_cast<size_t>(m_config->dirty_list_max_server.m_value),
 		"")
 	, m_nextSendDataDeadline(std::numeric_limits<int64_t>::max())
+	, m_pDGSManager(pReplicationModel->GetDGSManager())
 {
+	if (GetLocalHostType() == EHostType::GameServer && remoteHostType == EHostType::Replicant)
+	{
+		m_pLoadCostCalculator = std::make_unique<CLoadCostCalculator>(*this);
+	}
 	m_pEstablisher = std::make_unique<CContextEstablisher>("Network", pChannel->m_params.m_info.m_sessionGuid);
 }
 
 EHostType CReplicationViewNetworked::GetLocalHostType() const
 {
-	if (gEnv->bDedicated)
-	{
-		const SEngineConfigServerMesh& meshConfig = gEnv->pStartupConfig->GetConfig<SEngineConfigServerMesh>();
-		if (gEnv->bIsService || meshConfig.connect_to_hybrid.m_value == 0)
-		{
-			return EHostType::Replicant;
-		}
-		return EHostType::GameServer;
-	}
-
-	if (m_connectionInfo.m_remoteHostType == EHostType::GameClient)
-	{
-		return EHostType::Replicant;
-	}
-
-	return EHostType::GameClient;
+	return m_connectionInfo.m_localHostType;
 }
 
 EHostType CReplicationViewNetworked::GetRemoteHostType() const
@@ -6132,19 +6099,23 @@ CigOptionalErrorResult<SDisconnectionInfo> CReplicationViewNetworked::RecvMsgRel
 	return CigOptionalErrorResult<SDisconnectionInfo>(SUCCESS);
 }
 
-void CReplicationViewNetworked::SendLoadBalancingCost(float loadBalancingCost)
+void CReplicationViewNetworked::TickLoadCost()
 {
-	SendMsg(
-		static_cast<unsigned int>(ENetMsgType::LoadBalancingCost),
-		false,
-		4u,
-		[loadBalancingCost](CSerializedStreamWriter& writer)
+	if (!m_pLoadCostCalculator || m_bDead || !m_pReplicationModel || m_config->tick_interval.m_value <= 0.0f)
+	{
+		return;
+	}
+
+	const uint32_t totalBinds = static_cast<uint32_t>(m_repEntViewPtrList.size());
+	m_pLoadCostCalculator->CalculateAndMaybeSend(totalBinds - m_fullyBoundCount, m_fullyBoundCount);
+	m_pReplicationModel->QueueTimer(CTimeValue(m_config->tick_interval.m_value),
+		[weakView = weak_from_this()](CTimeValue)
 		{
-			uint32_t rawScore = 0;
-			std::memcpy(&rawScore, &loadBalancingCost, sizeof(rawScore));
-			writer.GetStream().WriteAlignedUInt32(rawScore);
-		},
-		CigFixedSizeFunction<24, 0, void(bool)>());
+			if (std::shared_ptr<IReplicationView> owner = weakView.lock())
+			{
+				static_cast<CReplicationViewNetworked*>(owner.get())->TickLoadCost();
+			}
+		});
 }
 
 CigOptionalErrorResult<SDisconnectionInfo> CReplicationViewNetworked::RecvMsgLoadBalancingCost(
@@ -6162,11 +6133,14 @@ CigOptionalErrorResult<SDisconnectionInfo> CReplicationViewNetworked::RecvMsgLoa
 			m_connectionId.m_salt);
 	}
 
-	uint32_t rawScore = 0;
-	reader.GetStream().ReadAlignedUInt32(rawScore);
-	float loadBalancingScore = 0.0f;
-	std::memcpy(&loadBalancingScore, &rawScore, sizeof(loadBalancingScore));
-
-	m_pReplicationModel->RecvLoadBalancingScore(shared_from_this(), loadBalancingScore);
+	if (m_pDGSManager)
+	{
+		uint32_t rawScore = 0;
+		uint32_t totalBinds = 0;
+		reader.GetStream().ReadAlignedUInt32(rawScore);
+		reader.GetStream().ReadAlignedUInt32(totalBinds);
+		const SLoadCostReport report = SLoadCostReport::Decode(rawScore, totalBinds);
+		m_pDGSManager->RecvLoadBalancingScore(m_connectionId, GetStreamingBias(report), report);
+	}
 	return CigOptionalErrorResult<SDisconnectionInfo>(SUCCESS);
 }

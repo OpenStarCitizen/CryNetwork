@@ -25,13 +25,15 @@
 #include "Replication/SerializedNetMsgs.h"
 
 class CBitStream;
+class CDGSManager;
+class CLoadCostCalculator;
 class CNetChannel;
 class CPacket;
 class CReplicatedEntity;
 class CReplicatedEntityView;
+class CReplicationModel;
 class CSerializedStreamReader;
 class CSerializedStreamWriter;
-struct IReplicationModel;
 struct SActiveStreamingBubble;
 struct SBindBatchData;
 struct SDisconnectionInfo;
@@ -71,7 +73,7 @@ public:
 
 	static std::shared_ptr<CReplicationViewNetworked> CreateReplicationViewNetworked(CNetChannel* pChannel, EHostType remoteHostType);
 
-	~CReplicationViewNetworked() override = default;
+	~CReplicationViewNetworked() override;
 
 	CigOptionalErrorResult<SDisconnectionInfo> OnPacket(CTimeValue asyncRecvTime, std::unique_ptr<CPacket> pPacket);
 	void OnWritable();
@@ -99,7 +101,6 @@ public:
 	void SendForceRebindEntity(EntityId entityId) override;
 	void SendDebugServerInfo(const SDebugServerInfo& serverInfo) override;
 	void SendDebugAuthorityChangeInfo(const eastl::basic_string_view<char>& authorityProcessName) override;
-	void SendLoadBalancingCost(float loadBalancingCost) override;
 	void SendReleasePlayerFromShard(EntityId playerId, const SDisconnectionInfo& disconnection, const std::vector<SStowRequest>& stowRequests) override;
 	bool Bind(const std::vector<eastl::span<CigPODWeakPtr<const CReplicatedEntity>>, TempAllocator<eastl::span<CigPODWeakPtr<const CReplicatedEntity>>>>& bindGroup) override;
 	bool BindBatchAsyncSpawnsCompleted(unsigned int batchId) override;
@@ -152,7 +153,10 @@ private:
 	friend class CCET_ServerReadyForStreaming;
 	friend class CCET_SendSetDebugTerritoryName;
 
-	CReplicationViewNetworked(CNetChannel* pChannel, IReplicationModel* pReplicationModel, EHostType remoteHostType, bool bindAllEntities);
+	friend class CLoadCostCalculator;
+
+	CReplicationViewNetworked(CNetChannel* pChannel, CReplicationModel* pReplicationModel, EHostType remoteHostType, bool bindAllEntities);
+	void TickLoadCost();
 
 	void SendPlayerInstanceId(const EntityId playerId, EPlayerInstanceSlot slot, EntityId instanceId) override;
 	void ClearAllState() override;
@@ -259,4 +263,6 @@ private:
 	} m_testMsgSender;
 	eastl::vector_map<CigPODWeakPtr<CReplicatedEntityView>, SParentAndTransform, cig::less<CigPODWeakPtr<CReplicatedEntityView>>> m_independentBindToPreviousHierarchyPosition;
 	CTimeValue m_nextSendDataDeadline;
+	CDGSManager* const m_pDGSManager;
+	std::unique_ptr<CLoadCostCalculator> m_pLoadCostCalculator;
 };

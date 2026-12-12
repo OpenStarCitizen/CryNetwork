@@ -6,7 +6,7 @@
 #include <Network/SequenceNumber.h>
 #include "Replication/HostType.h"
 
-using TReplicatedEntityModifiers = uint16_t;
+using TReplicatedEntityModifiers = uint32_t;
 using TReplicationViewEvents = unsigned int;
 using TReplicatedEntitySignature = unsigned int;
 using TReplicatedEntityViewModifiers = uint8_t;

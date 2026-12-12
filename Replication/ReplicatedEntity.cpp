@@ -15,6 +15,7 @@
 #include "Replication/LayoutCompare.h"
 #include "Replication/ReplicationModel.h"
 #include "Replication/ReplicationView.h"
+#include "Replication/Structs/SReplicatedEntityConfig.h"
 #include "Serialized/BitStream.h"
 #include "Serialized/SerializedMetaData.h"
 #include "Serialized/SerializedSizeCalculator.h"
@@ -341,6 +342,14 @@ CReplicatedEntity::~CReplicatedEntity()
 	m_layout = CSerializedEntityLayout();
 	m_replicatedTags.clear();
 	m_components.clear();
+}
+
+StartupConfig::SAutoRegisterConfig<SReplicatedEntityConfig> g_AutoRegConfigSReplicatedEntityConfig;
+
+bool CReplicatedEntity::IsAuthorityRoot() const
+{
+	static const bool zoneAttached = gEnv->pStartupConfig->GetConfig<SReplicatedEntityConfig>().enable_zone_attached_authority_roots.m_value != 0;
+	return IsStreamingRoot() || (zoneAttached && m_parentAttachId == 1186995890u && IsReplicationRoot());
 }
 
 const char* CReplicatedEntity::GetName() const

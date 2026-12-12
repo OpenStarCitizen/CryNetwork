@@ -17,7 +17,7 @@
 #include "Replication/ReplicationView.h"
 
 class CReplicatedEntityView;
-struct IReplicationModel;
+class IReplicationModel;
 
 class CReplicationViewAsyncSpawns : public CReplicationView
 {

@@ -1,4 +1,5 @@
 #include "StdAfx.h"
+#include <CryNetwork/IShardSupervisorService.h>
 #include "ContextEstablisher.h"
 
 #include <cstring>
@@ -453,7 +454,7 @@ void CContextEstablisher::GetMapNameAndGameRules(const char** ppMapName, const c
 		if (pShardSupervisor != nullptr)
 		{
 			pMapName = pShardSupervisor->GetMapName();
-			pGameRulesName = pShardSupervisor->GetGameRules();
+			pGameRulesName = pShardSupervisor->GetGameMode();
 			if (pMapName != nullptr && pGameRulesName != nullptr)
 			{
 				*ppMapName = pMapName;

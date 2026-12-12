@@ -544,7 +544,6 @@ CNetCVars::CNetCVars()
 	, net_use_territory_manager(0)
 	, net_territory_register_server_only_on_ready_for_streaming(1)
 	, net_territory_ignore_unit_claim_labels(0)
-	, net_enable_load_cost_calculation(0)
 	, net_test_msg_bandwidth_limit(0)
 	, net_test_msg_min_size(10)
 	, net_test_msg_max_size(20)
@@ -769,7 +768,6 @@ CNetCVars::CNetCVars()
 	pConsole->Register("net_use_territory_manager", &net_use_territory_manager, net_use_territory_manager, 0x2004, "Use Territory Manager to handle entity authority assignment", nullptr);
 	pConsole->Register("net_territory_register_server_only_on_ready_for_streaming", &net_territory_register_server_only_on_ready_for_streaming, net_territory_register_server_only_on_ready_for_streaming, 0x4, "Enable the call to OnGameServerSubscription only when the server is ready for streaming: 0 (default) = Enable the execution of OnGameServerSubscription from ChangeSubscription, 1 = Disable the execution of OnGameServerSubscription from ChangeSubscription", nullptr);
 	pConsole->Register("net_territory_ignore_unit_claim_labels", &net_territory_ignore_unit_claim_labels, net_territory_ignore_unit_claim_labels, 0x2004, "If enabled, the territory manager will ignore all claim labels", nullptr);
-	pConsole->Register("net_enable_load_cost_calculation", &net_enable_load_cost_calculation, net_enable_load_cost_calculation, 0x2004, "Enable the calculation of the servers load balancing cost", nullptr);
 
 	pConsole->AddCommand("net_async_disconnect_player", CNetCVars::RemoteCmdAsyncDisconnectPlayer, 0x804, "Test code to disconnect the local player using INetReplicationLayer::AsyncDisconnectPlayer called on the server", false);
 

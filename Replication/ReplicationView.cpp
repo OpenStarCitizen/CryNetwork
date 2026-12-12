@@ -1,4 +1,5 @@
 #include "StdAfx.h"
+#include <CryNetwork/IShardSupervisorService.h>
 #include "ReplicationView.h"
 
 #include <algorithm>
@@ -12,6 +13,8 @@
 #include "Replication/ReplicatedEntity.h"
 #include "Replication/ReplicatedEntityLookupId.h"
 #include "Replication/ReplicatedEntityView.h"
+#include "Replication/Structs/SLoadCostReport.h"
+#include "Replication/Structs/SReplicationViewNetworkedConfig.h"
 
 namespace
 {
@@ -118,7 +121,7 @@ void CReplicationView::UnregisterFromModel(EDisconnectionCause disconnectionCaus
 		if (pShardSupervisor != nullptr)
 		{
 			const CTimeValue uptime = gEnv->pTimer->GetAsyncTime() - m_initTime;
-			pShardSupervisor->NotifyServerDisconnect(disconnectionCause, uptime, m_localState >= eCVS_ReadyToStream);
+			pShardSupervisor->OnServerDisconnect(disconnectionCause, uptime, m_localState >= eCVS_ReadyToStream);
 		}
 	}
 
@@ -248,8 +251,11 @@ void CReplicationView::SendDebugAuthorityChangeInfo(const eastl::string_view& in
 {
 }
 
-void CReplicationView::SendLoadBalancingCost(float cost)
+float CReplicationView::GetStreamingBias(const SLoadCostReport& report) const
 {
+	const SReplicationViewNetworkedConfig& config = gEnv->pStartupConfig->GetConfig<SReplicationViewNetworkedConfig>();
+	return report.StreamingBias(static_cast<uint32_t>(m_repEntViewPtrList.size()),
+		config.extrapolated_score_min_binds.m_value, config.extrapolated_score_weight.m_value);
 }
 
 void CReplicationView::SendReleasePlayerFromShard(EntityId entityId, const SDisconnectionInfo& info, const std::vector<SStowRequest>& stowRequests)
@@ -606,7 +612,7 @@ CigPODWeakPtr<CReplicatedEntityView> CReplicationView::CreateEntityView(CigPODWe
 		}
 	}
 
-	CReplicatedEntityView* pRawView = new CReplicatedEntityView(this, pRepEnt);
+	CReplicatedEntityView* pRawView = new CReplicatedEntityView(this, pRepEnt->GetEntityId(), pRepEnt, pRepEnt->GetCurrentSequenceNumber());
 	CigPODWeakPtr<CReplicatedEntityView> pNewView = CigPODWeakPtr<CReplicatedEntityView>::make_from_this(pRawView);
 
 	std::pair<TRepEntViewPtrList::iterator, bool> insertResult = m_repEntViewPtrList.try_emplace(pRepEnt->GetEntityId(), pNewView);
@@ -717,6 +723,10 @@ void CReplicationView::DestroyEntityView(CigPODWeakPtr<CReplicatedEntityView> pR
 	{
 		if (it->second == pRepEntView)
 		{
+			if (pRepEntView->GetBindState() == CReplicatedEntityView::EBindState::Bound)
+			{
+				--m_fullyBoundCount;
+			}
 			m_repEntViewPtrList.erase(it);
 		}
 		else

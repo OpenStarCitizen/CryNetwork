@@ -1,4 +1,5 @@
 #include "StdAfx.h"
+#include <CryNetwork/IShardSupervisorService.h>
 #include "CET_ReplicationViewNetworked.h"
 #include "ContextEstablisher.h"
 #include "IReplicationView.h"
@@ -127,7 +128,7 @@ CigResult<IContextEstablishTask::EResult, SDisconnectionInfo> CCET_ShareGameCont
 	if (IShardSupervisorService* pShardSupervisor = pServicesInternal->GetShardSupervisorService())
 	{
 		szMapName = pShardSupervisor->GetMapName();
-		szGameRules = pShardSupervisor->GetGameRules();
+		szGameRules = pShardSupervisor->GetGameMode();
 	}
 
 	if (szMapName == nullptr)

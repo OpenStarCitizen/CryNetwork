@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -51,7 +53,7 @@ struct STokenRequestParams;
 
 using EReplicatedEntityHandle = CEntityComponentNetworkPtrWrapper::EStorage;
 using TReplicatedEntitySignature = uint32_t;
-using TReplicatedEntityModifiers = uint16_t;
+using TReplicatedEntityModifiers = uint32_t;
 using TReplicatedEntitySequenceNumber = CSequenceNumber<uint32_t>;
 using CReplicatedEntityWeakPtr = CigPODWeakPtr<CReplicatedEntity>;
 using CReplicatedEntityWeakConstPtr = CigPODWeakPtr<const CReplicatedEntity>;
@@ -59,7 +61,7 @@ using TReplicatedEntityWeakPtrTmpArray = std::vector<CigPODWeakPtr<CReplicatedEn
 using TReplicatedEntityPtrThreadSafeList = CIGThreadSafeObjectContainer<CigPODWeakPtr<CReplicatedEntity>>;
 using TReplicatedEntityPtrsByEntityId = CEntityPtrsByEntityId<CigPODWeakPtr<const CReplicatedEntity>, 16>;
 
-enum EReplicatedEntityModifiers : uint16_t
+enum EReplicatedEntityModifiers : TReplicatedEntityModifiers
 {
 	SuspendedPlayer = 0x1,
 	Removing = 0x2,
@@ -74,6 +76,7 @@ enum EReplicatedEntityModifiers : uint16_t
 	OrphanRoot = 0x400,
 	StreamingRoot = 0x800,
 	PotentialAuthorityChange = 0x1000,
+	RuntimeTerritory = 0x10000,
 };
 
 enum ENetworkDirtyFlags : uint16_t
@@ -275,42 +278,42 @@ public:
 		return (static_cast<uint32_t>(m_flags) & flags) != 0;
 	}
 
-	uint16_t GetModifiers() const
+	TReplicatedEntityModifiers GetModifiers() const
 	{
 		return m_modifiers;
 	}
 
-	void SetModifier(uint16_t modifier)
+	void SetModifier(TReplicatedEntityModifiers modifier)
 	{
 		m_modifiers |= modifier;
 	}
 
-	void AddModifiers(uint16_t modifiers)
+	void AddModifiers(TReplicatedEntityModifiers modifiers)
 	{
 		m_modifiers |= modifiers;
 	}
 
-	void ClearModifier(uint16_t modifier)
+	void ClearModifier(TReplicatedEntityModifiers modifier)
 	{
 		m_modifiers &= ~modifier;
 	}
 
-	void RemoveModifiers(uint16_t modifiers)
+	void RemoveModifiers(TReplicatedEntityModifiers modifiers)
 	{
 		m_modifiers &= ~modifiers;
 	}
 
-	void ResetRuntimeFlag(uint16_t flag)
+	void ResetRuntimeFlag(TReplicatedEntityModifiers flag)
 	{
 		m_modifiers &= ~flag;
 	}
 
-	bool HasModifier(uint16_t modifier) const
+	bool HasModifier(TReplicatedEntityModifiers modifier) const
 	{
 		return (m_modifiers & modifier) == modifier;
 	}
 
-	bool CheckModifiersAny(uint16_t modifiers) const
+	bool CheckModifiersAny(TReplicatedEntityModifiers modifiers) const
 	{
 		return (m_modifiers & modifiers) != 0;
 	}
@@ -797,10 +800,7 @@ public:
 	{
 	}
 
-	bool IsAuthorityRoot() const
-	{
-		return (m_parentAttachId == 1186995890u && IsReplicationRoot()) || IsStreamingRoot();
-	}
+	bool IsAuthorityRoot() const;
 
 	bool IsStarHashable() const
 	{
@@ -1193,8 +1193,8 @@ private:
 
 	EntityId m_entityId;
 	EEntityFlags m_flags;
-	uint16_t m_modifiers;
-	uint16_t m_territoryIndex;
+	TReplicatedEntityModifiers m_modifiers;
+	std::atomic<uint16_t> m_territoryIndex;
 	uint16_t m_toNetworkDirtyFlags;
 	uint16_t m_toGameDirtyFlags;
 	SReplicatedEntityLookupId m_lookupId;

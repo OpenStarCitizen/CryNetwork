@@ -21,7 +21,7 @@ private:
 
 public:
 	StartupConfig::SValue<int> track_dgs_assignments;
-	StartupConfig::SValue<float> territory_load_cost_biasing;
+	StartupConfig::SValue<float> streaming_group_load_cost_biasing;
 };
 
 class CDGSAssignmentManager

@@ -1,5 +1,6 @@
 #include "StdAfx.h"
 #include "CET_EntityGraph.h"
+#include <CryNetwork/IShardSupervisorService.h>
 
 #include <cstring>
 #include <utility>
@@ -40,7 +41,7 @@ CigResult<IContextEstablishTask::EResult, SDisconnectionInfo> CCET_SeedShardAndW
 		CRY_ASSERT(pShardSupervisor != nullptr);
 
 		ISeedingService::SSeedShardRequest seedRequest;
-		pShardSupervisor->GetSeedShardRequest(seedRequest);
+		pShardSupervisor->GetSeedingRequest(seedRequest);
 
 		ISeedingService* pSeedingService = pServicesInternal->GetSeedingService();
 		CFuture<CigResult<ISeedingService::SSheedShardResponse, CigError>> future = pSeedingService->SeedShard(seedRequest);

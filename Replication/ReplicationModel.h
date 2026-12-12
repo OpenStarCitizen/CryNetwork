@@ -55,7 +55,6 @@ class CDGSManager;
 class CEntityComponentNetworkPtrWrapper;
 class CEntitySubscriptionServiceClient;
 class CGameContextProxy;
-class CLoadCostCalculator;
 class CMissionServiceClient;
 class CReplicatedEntity;
 class CReplicationViewEditor;
@@ -243,7 +242,7 @@ public:
 	virtual void RecvGameNetMsgToClient(const SNetworkNodeId& fromNodeId, CSerializedStreamReader& reader) override;
 	virtual void RecvGameNetMsgBroadcast(const SNetworkNodeId& fromNodeId, CSerializedStreamReader& reader) override;
 	virtual void RecvReleasePlayerFromShard(EntityId playerId, SDisconnectionInfo&& disconnection, const eastl::span<SStowRequest>& stowRequests) override;
-	virtual void RecvLoadBalancingScore(std::shared_ptr<IReplicationView> pSourceView, float loadBalancingScore) override;
+	CDGSManager* GetDGSManager() const { return m_pDGSManager.get(); }
 	virtual std::weak_ptr<IReplicationView> SendLocationResolutionRequest(const SSpawnResolutionRequest& requestData) override;
 	virtual void AssignAuthorityPostBind(std::shared_ptr<IReplicationView> pSourceView, CigPODWeakPtr<const CReplicatedEntity> pReplicationRoot) override;
 	virtual void Create(eastl::vector<CigPODWeakPtr<CReplicatedEntity>>& entities, const SInventoryId& inventoryId) override;
@@ -289,7 +288,6 @@ public:
 	void SendStreamingBubbleCreate(const SActiveStreamingBubble& bubble, const CCigBitSet<1024>& views);
 	void SendStreamingBubbleUpdate(const SActiveStreamingBubble& bubble, const CCigBitSet<1024>& views);
 	void SendStreamingBubbleRemove(const CryGUID& bubbleId, const CCigBitSet<1024>& views);
-	void SendLoadBalancingCost(float loadBalancingCost);
 	void StartDummyServers(size_t count);
 	void ProcessStarHashResult(CigPODWeakPtr<CReplicatedEntity> pRepEnt, bool isStreamedIn, const CCigBitSet<1024>& boundViewsBitSet);
 	bool HasConnectionIdReadyForStreaming(const SConnectionId& connectionId) const;
@@ -469,7 +467,6 @@ private:
 	std::vector<unsigned int> m_alwaysStreamedInEntityClasses;
 	unsigned int m_statusPublisherHandle;
 	SStreamingGroupRootCache m_unstreamableStreamingGroupRootCache;
-	std::unique_ptr<CLoadCostCalculator> m_pLoadCostCalculator;
 	std::array<unsigned int, 4> m_remoteHostTypeCounter;
 	std::vector<SAbandonedTokens> m_abandonedTokensQueue;
 	bool m_isProcessingUnbinds;

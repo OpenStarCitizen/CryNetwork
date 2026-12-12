@@ -32,6 +32,14 @@ void CReplicatedEntityView::SetBindState(EBindState bindState)
 {
 	if (static_cast<uint32_t>(m_bindState) < static_cast<uint8_t>(bindState))
 	{
+		if (m_bindState == EBindState::Bound)
+		{
+			--m_pView->m_fullyBoundCount;
+		}
+		if (bindState == EBindState::Bound)
+		{
+			++m_pView->m_fullyBoundCount;
+		}
 		m_bindState = bindState;
 	}
 }
